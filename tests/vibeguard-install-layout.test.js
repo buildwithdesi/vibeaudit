@@ -140,4 +140,30 @@ describe('VibeGuard installed runtime', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('the hook denies when its runtime loads but is empty, as a cut-off copy leaves it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'vibeguard-runtime-empty-test-'));
+    try {
+      mkdirSync(join(root, 'bin'), { recursive: true });
+      mkdirSync(join(root, 'src', 'guard'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'bin', 'vibeguard-hook.js'), join(root, 'bin', 'vibeguard-hook.js'));
+      writeFileSync(join(root, 'src', 'guard', 'hook.js'), '');
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\r\n');
+      const hook = spawnSync(process.execPath, [join(root, 'bin', 'vibeguard-hook.js')], {
+        cwd: root,
+        env: isolatedEnv(root),
+        encoding: 'utf8',
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'git status' },
+        }),
+      });
+      assert.equal(hook.status, 2, 'an empty runtime must block, not pass the call through');
+      assert.match(hook.stderr, /missing export/);
+      assert.equal(JSON.parse(hook.stdout).hookSpecificOutput.permissionDecision, 'deny');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
