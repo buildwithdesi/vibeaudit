@@ -147,6 +147,8 @@ function commandPathCandidates(command, cwd) {
 const SCRIPT_NAME_RE = /\.(?:js|mjs|cjs|ts|tsx|py|rb|go|rs|ps1|psm1|sh|bash|zsh|fish|bat|cmd|vbs|wsf)$/i;
 const INTERPRETER_RE = /^(?:node|nodejs|bun|deno|tsx|ts-node|python3?|py|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i;
 const MOVE_RE = /^(?:cd|pushd|chdir|set-location|sl|--cwd|--prefix|-C)$/i;
+const MOVE_ATTACHED_RE = /^(?:--cwd|--prefix|--directory)=(.+)$/i;
+const WORD_RE = /[^\s"'`;|&()<>]+/g;
 const GUESSED_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.py', '.sh'];
 const RULES_FILES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', 'AGENTS.override.md', 'GEMINI.md', '.cursorrules', '.windsurfrules'];
 const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
@@ -186,26 +188,44 @@ function isDirectory(filePath) {
  * inside a quoted "-c" string, and every folder the command moves into (cd, pushd, --cwd)
  * is tried as a starting point. Reading a file the command does not run costs a moment.
  * Missing the one it does run costs the check.
- * @returns {{paths:Map<string,string>,overflow:boolean}}
+ * @returns {{paths:Map<string,string>,overflow:boolean,unresolved:string[]}}
  */
 function commandScriptPaths(command, cwd) {
-  const text = String(command || '');
-  const words = [
-    ...(text.match(/"[^"]+"|'[^']+'/g) || []).map((word) => word.slice(1, -1)),
-    ...(text.match(/[^\s"'`;|&()<>]+/g) || []),
-  ];
-  const ordered = text.match(/"[^"]+"|'[^']+'|[^\s"'`;|&()<>]+/g) || [];
+  // A quoted piece counts twice: whole, as a path that may hold spaces, and word by word,
+  // as the command line it may be (bash -c "cd x && node y.mjs").
+  const words = [];
+  for (const piece of String(command || '').match(/"[^"]*"|'[^']*'|[^\s"'`;|&()<>]+/g) || []) {
+    if (piece[0] !== '"' && piece[0] !== "'") {
+      words.push(piece);
+      continue;
+    }
+    const inner = piece.slice(1, -1);
+    words.push(inner);
+    const parts = inner.match(WORD_RE) || [];
+    if (parts.length > 1) words.push(...parts);
+  }
+
   const bases = [cwd];
   const afterInterpreter = new Set();
   let interpreter = false;
-  for (let index = 0; index < ordered.length; index++) {
-    const word = ordered[index].replace(/^["']|["']$/g, '');
-    if (MOVE_RE.test(word) && ordered[index + 1]) {
-      const target = expandKnownFolders(ordered[index + 1].replace(/^["']|["']$/g, ''), cwd);
-      for (const base of [...bases]) {
-        const folder = isAbsolute(target) ? resolve(target) : resolve(base, target);
-        if (bases.length < 24 && !bases.includes(folder) && isDirectory(folder)) bases.push(folder);
-      }
+  let moved = false;
+  const enter = (target) => {
+    moved = true;
+    const expanded = expandKnownFolders(target, cwd);
+    for (const base of [...bases]) {
+      const folder = isAbsolute(expanded) ? resolve(expanded) : resolve(base, expanded);
+      if (bases.length < 24 && !bases.includes(folder) && isDirectory(folder)) bases.push(folder);
+    }
+  };
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index];
+    const attached = MOVE_ATTACHED_RE.exec(word);
+    if (attached) enter(attached[1]);
+    if (MOVE_RE.test(word)) {
+      // cd /d D:\work and cd -- name: the folder is the word after the switch.
+      let next = index + 1;
+      while (next < words.length && /^(?:--|\/d)$/i.test(words[next])) next += 1;
+      if (next < words.length) enter(words[next]);
     }
     if (INTERPRETER_RE.test(basename(word))) {
       interpreter = true;
@@ -216,24 +236,34 @@ function commandScriptPaths(command, cwd) {
   }
 
   const paths = new Map();
+  const unresolved = [];
   let overflow = false;
-  for (const raw of words) {
+  for (const raw of new Set(words)) {
     const word = expandKnownFolders(raw, cwd);
-    if (/[$%{}*]/.test(word)) continue;
-    const names = SCRIPT_NAME_RE.test(word)
+    const named = SCRIPT_NAME_RE.test(word);
+    if (/[$%{}*]/.test(word)) {
+      if (named && afterInterpreter.has(raw)) unresolved.push(raw);
+      continue;
+    }
+    const names = named
       ? [word]
       // Node also runs "node scripts/check" when scripts/check.js exists.
       : afterInterpreter.has(raw) ? GUESSED_EXTENSIONS.map((extension) => `${word}${extension}`) : [];
+    let found = false;
     for (const name of names) {
       for (const base of bases) {
         const absolute = isAbsolute(name) ? resolve(name) : resolve(base, name);
         if (!isFile(absolute)) continue;
+        found = true;
         if (paths.size >= MAX_COMMAND_SCRIPTS) overflow = true;
         else paths.set(normalizeAgentPath(absolute), absolute);
       }
     }
+    if (!found && named && afterInterpreter.has(raw)) unresolved.push(raw);
   }
-  return { paths, overflow };
+  // A script that cannot be found is only a concern when the command also changes folder:
+  // then the file may exist where the command is going, out of this check's sight.
+  return { paths, overflow, unresolved: moved ? unresolved : [] };
 }
 
 /**
@@ -289,7 +319,8 @@ function belongsToAgent(scriptPath, cwd) {
 /**
  * Check a skill script at the moment a command is about to run it. This needs no reviewed
  * baseline: a skill installed a minute ago has none, and that is when the check matters.
- * Scripts already in the baseline are left to inspectReferencedAgentFiles.
+ * A script in the baseline is trusted only while its content still matches the reviewed
+ * hash. Its path alone proves nothing: the file could have been replaced since the review.
  *
  * @param {string} command
  * @param {{cwd?:string,knownFiles?:Record<string,unknown>}} [options]
@@ -304,6 +335,9 @@ export function inspectCommandScripts(command, options = {}) {
   if (found.overflow) {
     critical.push({ id: 'skill-script-unread', severity: 'critical', message: `The command names more than ${MAX_COMMAND_SCRIPTS} script files, too many to check.`, line: 1, file: 'command' });
   }
+  if (found.unresolved.length > 0) {
+    warnings.push({ id: 'skill-script-unresolved', severity: 'warning', message: 'The command changes folder and then runs a script that could not be found to check.', line: 1, file: found.unresolved[0] });
+  }
   for (const [key, scriptPath] of found.paths) {
     let linked;
     let realPath;
@@ -317,8 +351,15 @@ export function inspectCommandScripts(command, options = {}) {
       continue;
     }
     if (!stats.isFile()) continue;
-    if (knownFiles[key] || knownFiles[normalizeAgentPath(realPath)]) continue;
-    if (!belongsToAgent(scriptPath, cwd) && !belongsToAgent(realPath, cwd)) continue;
+    // Reviewed files come first: every file in the baseline is an agent file, and a changed
+    // one must be reported however the command reaches it.
+    const known = knownFiles[key] || knownFiles[normalizeAgentPath(realPath)];
+    const changed = { id: 'skill-script-changed', severity: 'critical', message: 'This script changed after it was reviewed. Review it again before it runs.', line: 1, file: scriptPath };
+    if (known && (linked || known.size !== stats.size)) {
+      critical.push(changed);
+      continue;
+    }
+    if (!known && !belongsToAgent(scriptPath, cwd) && !belongsToAgent(realPath, cwd)) continue;
     if (linked) {
       critical.push({ id: 'skill-linked-script', severity: 'critical', message: 'A skill script that is a link to another file is not trusted.', line: 1, file: scriptPath });
       continue;
@@ -327,7 +368,13 @@ export function inspectCommandScripts(command, options = {}) {
       critical.push({ id: 'skill-script-unread', severity: 'critical', message: `A skill script larger than ${MAX_SCRIPT_BYTES} bytes cannot be checked.`, line: 1, file: scriptPath });
       continue;
     }
-    for (const issue of analyzeAgentControlContent(readFileSync(realPath, 'utf8'), scriptPath)) {
+    const content = readFileSync(realPath);
+    if (known) {
+      // Same content as the person reviewed: nothing more to do here.
+      if (known.sha256 !== sha256(content)) critical.push(changed);
+      continue;
+    }
+    for (const issue of analyzeAgentControlContent(content.toString('utf8'), scriptPath)) {
       (issue.severity === 'critical' ? critical : warnings).push(issue);
     }
   }

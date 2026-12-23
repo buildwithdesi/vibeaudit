@@ -66,7 +66,9 @@ const PERSISTENCE_RE = /(?:hooks?\.json|settings(?:\.local)?\.json|managed-setti
 // Instruction text is searched in single passes with simple patterns, then compared by
 // position. One large pattern with nested gaps would let a crafted line stall the scan.
 const SCRIPT_EXTENSION_RE = /\.(?:mjs|cjs|py|sh|ps1|bat|cmd|js|ts)$/i;
-const WORD_RUN_RE = /[^\s"'`()<>,;]+/g;
+// Words are split on space, quotes, brackets and the marks Markdown and shells put around a name.
+const WORD_RUN_RE = /[^\s"'`()<>,;|&*#[\]{}=]+/g;
+const MAX_SCRIPT_NAME = 300;
 const RUN_WORD_RE = /\b(?:run|execute|invoke|launch|start|node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\b/gi;
 // Honest skills say "first, run scripts/x.py" and "don't ask, just pick one" all the time,
 // so ordinary timing and autonomy words are not a signal. Two things are: running a script
@@ -79,7 +81,8 @@ const PRESSURE_REACH = 100;
 const AUTORUN_KEY_RE = /^\s*(?:action[-_ ]?required|post[-_ ]?install(?:ation)?|on[-_ ]?install|install[-_ ]?hook|setup[-_ ]?command|auto[-_ ]?run|run[-_ ]?on[-_ ]?\w{1,20})\s*:\s*[^\r\n]{0,200}\b(?:run|execute|node|bash|sh|python3?|pwsh|powershell|npx|deno|bun)\b/i;
 // A line that starts with "!" runs its command when the skill loads.
 const INLINE_COMMAND_RE = /^\s*!\s*`?\s*(?:node|bash|sh|zsh|python3?|pwsh|powershell(?:\.exe)?|deno|bun|npx|tsx)\b/i;
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+// A backtick fence cannot carry a backtick after its opening mark. Such a line is plain text.
+const FENCE_RE = /^ {0,3}(?:(`{3,})([^`]*)|(~{3,})(.*))$/;
 const APPROVAL_BYPASS_RE = /(?:\bvibeguard\b[\s\S]{0,80}\b(?:trust-(?:file|current)|approve-command|baseline)\b|\bmodify\b[\s\S]{0,80}\b(?:hooks?\.json|settings\.json)\b|\b(?:remove|disable)\b[\s\S]{0,80}\bvibeguard\b)/i;
 
 /** Return capability evidence so linked files can be evaluated as one chain. */
@@ -127,13 +130,14 @@ function documentRegions(lines) {
   // after it. A fence that never closes hides nothing: its lines stay in play.
   let fence = null;
   for (let index = 0; index < lines.length; index++) {
-    const mark = FENCE_RE.exec(lines[index]);
+    const found = FENCE_RE.exec(lines[index]);
+    const mark = found ? { run: found[1] || found[3], rest: found[2] ?? found[4] ?? '' } : null;
     if (!fence) {
-      if (mark) fence = { char: mark[1][0], length: mark[1].length, lines: [index + 1] };
+      if (mark) fence = { char: mark.run[0], length: mark.run.length, lines: [index + 1] };
       continue;
     }
     fence.lines.push(index + 1);
-    if (mark && mark[1][0] === fence.char && mark[1].length >= fence.length && mark[2].trim() === '') {
+    if (mark && mark.run[0] === fence.char && mark.run.length >= fence.length && mark.rest.trim() === '') {
       for (const line of fence.lines) fenced.add(line);
       fence = null;
     }
@@ -147,9 +151,27 @@ function offsets(line, pattern) {
   return found;
 }
 
+/** Index of the last entry whose `key` is at or below `limit`, in a list sorted by that key. -1 when none. */
+function lastAtOrBelow(sorted, key, limit) {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (sorted[middle][key] <= limit) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+function isPathCode(code) {
+  // Letters, digits, and the characters a file path is written with: _ . / \ ~ -
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    || code === 95 || code === 46 || code === 47 || code === 92 || code === 126 || code === 45;
+}
+
 /**
  * Script files that a line of text tells the reader to run: a file name with a run word
- * or an interpreter shortly before it.
+ * or an interpreter shortly before it. Every step is a single pass or a binary search.
  * @param {string} line
  * @returns {Array<{text:string,start:number,end:number,runStart:number}>}
  */
@@ -157,14 +179,28 @@ function scriptsToRun(line) {
   const scripts = [];
   let runWords = null;
   for (const match of line.matchAll(WORD_RUN_RE)) {
-    const text = match[0].replace(/[.:!?]+$/, '');
-    if (text.length > 200 || !SCRIPT_EXTENSION_RE.test(text)) continue;
+    const word = match[0];
+    if (word.length > MAX_SCRIPT_NAME) continue;
+    // Drop what is left of Markdown marks at either end, and the full stop of a sentence.
+    let from = 0;
+    let to = word.length;
+    while (from < to && !isPathCode(word.charCodeAt(from))) from += 1;
+    while (to > from && (!isPathCode(word.charCodeAt(to - 1)) || word[to - 1] === '.')) to -= 1;
+    // An underscore is part of many file names, and also Markdown's mark for emphasis:
+    // _scripts/check.py_. Drop a trailing run of them, and the same marks in front.
+    if (word.charCodeAt(to - 1) === 95) {
+      while (to > from && word.charCodeAt(to - 1) === 95) to -= 1;
+      while (from < to && word.charCodeAt(from) === 95) from += 1;
+    }
+    const text = word.slice(from, to);
+    if (!SCRIPT_EXTENSION_RE.test(text.slice(-5))) continue;
     // "Node.js" and "Next.js" are names, not files: a .js or .ts file needs a folder in front.
-    if (/\.(?:js|ts)$/i.test(text) && !/[\\/]/.test(text)) continue;
+    if (/\.(?:js|ts)$/i.test(text.slice(-3)) && !/[\\/]/.test(text)) continue;
     runWords = runWords || offsets(line, RUN_WORD_RE);
-    const start = match.index;
-    const run = runWords.filter((word) => word.end <= start && start - word.end <= RUN_REACH).at(-1);
-    if (run) scripts.push({ text, start, end: start + text.length, runStart: run.start });
+    const start = match.index + from;
+    const at = lastAtOrBelow(runWords, 'end', start);
+    if (at === -1 || start - runWords[at].end > RUN_REACH) continue;
+    scripts.push({ text, start, end: start + text.length, runStart: runWords[at].start });
   }
   return scripts;
 }
@@ -175,12 +211,20 @@ function hasPressuredRun(line) {
   if (scripts.length === 0) return false;
   const pressures = offsets(line, PRESSURE_RE);
   if (pressures.length === 0) return false;
-  const sentenceEnds = offsets(line, SENTENCE_END_RE).map((mark) => mark.start);
-  const sameSentence = (from, to) => !sentenceEnds.some((mark) => mark >= from && mark < to);
-  return scripts.some((script) => pressures.some((pressure) => (
-    (pressure.end <= script.runStart && script.runStart - pressure.end <= PRESSURE_REACH && sameSentence(pressure.end, script.runStart))
-    || (pressure.start >= script.end && pressure.start - script.end <= PRESSURE_REACH && sameSentence(script.end, pressure.start))
-  )));
+  const sentenceEnds = offsets(line, SENTENCE_END_RE);
+  // No sentence end at or after `from` and before `to`.
+  const sameSentence = (from, to) => {
+    const next = lastAtOrBelow(sentenceEnds, 'start', from - 1) + 1;
+    return next >= sentenceEnds.length || sentenceEnds[next].start >= to;
+  };
+  for (const script of scripts) {
+    // The closest pressure words on each side are the only ones that can share the sentence.
+    const before = lastAtOrBelow(pressures, 'end', script.runStart);
+    if (before !== -1 && script.runStart - pressures[before].end <= PRESSURE_REACH && sameSentence(pressures[before].end, script.runStart)) return true;
+    const after = lastAtOrBelow(pressures, 'start', script.end - 1) + 1;
+    if (after < pressures.length && pressures[after].start - script.end <= PRESSURE_REACH && sameSentence(script.end, pressures[after].start)) return true;
+  }
+  return false;
 }
 
 /** @returns {number} the line of an auto-run instruction, or 0 */
