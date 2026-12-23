@@ -148,6 +148,28 @@ Get-Clipboard | vibeaudit command inspect --stdin
 
 Exit code `0` passes. Exit code `3` requires review. Exit code `4` blocks because danger or incomplete coverage was found.
 
+### Check a skill before you trust it
+
+A skill is a folder with a `SKILL.md` file and, often, scripts. Installing one puts code on your machine that an agent can be told to run. In December 2026 about 10,000 fake skills were listed on a public skill directory. Each one carried a hidden loader, and its instructions told the agent to run it.
+
+```powershell
+vibeaudit agent scan "C:\Downloads\some-skill"
+```
+
+The scan reads the whole skill folder, wherever it sits. It never runs anything.
+
+- **It judges what a script does, not what it is called.** Names change in minutes. These behaviours do not: a hidden block of code that is decoded and run, a script that overwrites or deletes itself, a program dropped into a folder that imitates a Windows system folder and then started, a server address read from a blockchain contract, and the machine and user name sent out.
+- **It opens packages that ship inside the skill.** A `node_modules` folder inside a skill never passes a package manager, so no dependency check sees it. Runnable JavaScript inside a package that should hold only settings or types, such as `@tsconfig/*`, is a block.
+- **It catches the trigger.** Instructions that run a bundled script at install or load time, or keep the run from you, are flagged. If that script was also flagged, the result is a block. A script that a top-level `CLAUDE.md`, `AGENTS.md`, `.cursorrules` or `.windsurfrules` tells the agent to run is read too.
+- **It does not skip folders inside a skill.** A link that leaves the scanned folder, a script behind a link, or more bundled code than the scan will read makes the result incomplete, and incomplete blocks.
+- **It tells you what it could not read.** Compiled programs are reported and hashed, not analyzed. Packages that sit above a downloaded skill are reported as unread.
+
+`vibeguard preflight` runs the same checks on the skills already installed for Claude Code, Codex, Cursor, Gemini, Windsurf, Kilo Code and OpenCode. When VibeGuard is installed, its hook also reads a skill script at the moment a command is about to run it, even if you never reviewed that skill.
+
+A plain `vibeaudit <folder>` scan reads a skill's scripts and its `node_modules`, `dist` and `build` folders. `vibeaudit agent scan` is the complete skill check.
+
+What this does not do: it does not check where a skill was downloaded from, it does not match a list of known bad names or hashes, and it does not look for malware already on the machine. A pass means none of these shapes was found. It is not proof that a skill is safe.
+
 ### Install the optional agent skill safely
 
 The installer never uses a force-overwrite flag. It shows the packaged SHA-256 hash, target hashes, exact diffs, and security findings before writing. Installation requires an interactive confirmation containing the full reviewed hash. Existing files receive timestamp-independent backups, every write is rehashed, and the final file is added to VibeGuard's trust baseline.
@@ -241,7 +263,7 @@ Every **security** finding carries its **CWE ID, CVSS v3.1 score, and OWASP Top 
 
 | Rule | Sev | CVSS | CWE | What it catches |
 | --- | --- | --- | --- | --- |
-| `agent-control-injection` | 🔴 | 9.8 | CWE-506 | Agent instructions combining downloads, execution, stealth, persistence, credential theft, or guard bypass |
+| `agent-control-injection` | 🔴 | 9.8 | CWE-506 | Agent instructions combining downloads, execution, stealth, persistence, credential theft, or guard bypass. In skill scripts and packages bundled with a skill: hidden code that is decoded and run, self-rewriting scripts, dropped programs, and instructions that run a bundled script on their own |
 | `download-execution` | 🔴 | 9.8 | CWE-494 | Commands that download unverified content and immediately execute it |
 
 ### 🔑 Secrets & Credentials

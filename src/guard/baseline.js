@@ -145,57 +145,143 @@ function commandPathCandidates(command, cwd) {
 }
 
 const SCRIPT_NAME_RE = /\.(?:js|mjs|cjs|ts|tsx|py|rb|go|rs|ps1|psm1|sh|bash|zsh|fish|bat|cmd|vbs|wsf)$/i;
+const INTERPRETER_RE = /^(?:node|nodejs|bun|deno|tsx|ts-node|python3?|py|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i;
+const MOVE_RE = /^(?:cd|pushd|chdir|set-location|sl|--cwd|--prefix|-C)$/i;
+const GUESSED_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.py', '.sh'];
 const RULES_FILES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', 'AGENTS.override.md', 'GEMINI.md', '.cursorrules', '.windsurfrules'];
 const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_RULES_BYTES = 512 * 1024;
+const MAX_COMMAND_SCRIPTS = 200;
 
-/** Script files a command names, as real paths. A bare file name counts, read from the working folder. */
-function commandScriptPaths(command, cwd) {
-  const paths = new Map();
+function expandKnownFolders(token, cwd) {
   const userRoot = homedir();
-  const tokens = String(command || '').match(/"[^"]+"|'[^']+'|[^\s;|&]+/g) || [];
-  for (const raw of tokens) {
-    const token = raw.replace(/^["']|["']$/g, '')
-      .replace(/^~(?=[\\/])/, userRoot)
-      .replace(/^%USERPROFILE%(?=[\\/])/i, userRoot)
-      .replace(/^\$env:USERPROFILE(?=[\\/])/i, userRoot);
-    if (!SCRIPT_NAME_RE.test(token) || /[$%{}*]/.test(token)) continue;
-    const absolute = isAbsolute(token) ? resolve(token) : resolve(cwd, token);
-    paths.set(normalizeAgentPath(absolute), absolute);
-    if (paths.size >= 12) break;
+  return token
+    .replace(/^~(?=[\\/]|$)/, userRoot)
+    .replace(/^%USERPROFILE%/i, userRoot)
+    .replace(/^\$env:USERPROFILE/i, userRoot)
+    .replace(/^\$\{HOME\}|^\$HOME\b/, userRoot)
+    .replace(/^\$\{PWD\}|^\$PWD\b|^%CD%/i, cwd);
+}
+
+function isFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
   }
-  return paths;
+}
+
+function isDirectory(filePath) {
+  try {
+    return statSync(filePath).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**
- * True when a script is part of a skill, or when a rules file in the working folder tells
- * the agent to run it. Other project scripts are the person's own code and are left alone.
+ * Script files a command could run, as real files on disk.
+ *
+ * This is not a shell parser. It reads wide on purpose: every path-like word counts, also
+ * inside a quoted "-c" string, and every folder the command moves into (cd, pushd, --cwd)
+ * is tried as a starting point. Reading a file the command does not run costs a moment.
+ * Missing the one it does run costs the check.
+ * @returns {{paths:Map<string,string>,overflow:boolean}}
+ */
+function commandScriptPaths(command, cwd) {
+  const text = String(command || '');
+  const words = [
+    ...(text.match(/"[^"]+"|'[^']+'/g) || []).map((word) => word.slice(1, -1)),
+    ...(text.match(/[^\s"'`;|&()<>]+/g) || []),
+  ];
+  const ordered = text.match(/"[^"]+"|'[^']+'|[^\s"'`;|&()<>]+/g) || [];
+  const bases = [cwd];
+  const afterInterpreter = new Set();
+  let interpreter = false;
+  for (let index = 0; index < ordered.length; index++) {
+    const word = ordered[index].replace(/^["']|["']$/g, '');
+    if (MOVE_RE.test(word) && ordered[index + 1]) {
+      const target = expandKnownFolders(ordered[index + 1].replace(/^["']|["']$/g, ''), cwd);
+      for (const base of [...bases]) {
+        const folder = isAbsolute(target) ? resolve(target) : resolve(base, target);
+        if (bases.length < 24 && !bases.includes(folder) && isDirectory(folder)) bases.push(folder);
+      }
+    }
+    if (INTERPRETER_RE.test(basename(word))) {
+      interpreter = true;
+    } else if (interpreter && !word.startsWith('-')) {
+      afterInterpreter.add(word);
+      interpreter = false;
+    }
+  }
+
+  const paths = new Map();
+  let overflow = false;
+  for (const raw of words) {
+    const word = expandKnownFolders(raw, cwd);
+    if (/[$%{}*]/.test(word)) continue;
+    const names = SCRIPT_NAME_RE.test(word)
+      ? [word]
+      // Node also runs "node scripts/check" when scripts/check.js exists.
+      : afterInterpreter.has(raw) ? GUESSED_EXTENSIONS.map((extension) => `${word}${extension}`) : [];
+    for (const name of names) {
+      for (const base of bases) {
+        const absolute = isAbsolute(name) ? resolve(name) : resolve(base, name);
+        if (!isFile(absolute)) continue;
+        if (paths.size >= MAX_COMMAND_SCRIPTS) overflow = true;
+        else paths.set(normalizeAgentPath(absolute), absolute);
+      }
+    }
+  }
+  return { paths, overflow };
+}
+
+/**
+ * True when a script is part of a skill, or when a rules file tells the agent to run it.
+ * Other project scripts are the person's own code and are left alone.
  */
 function belongsToAgent(scriptPath, cwd) {
   if (isAgentControlPath(scriptPath)) return true;
+  // A folder that holds SKILL.md is a skill, at any depth above the script.
   let folder = dirname(scriptPath);
-  for (let depth = 0; depth < 6; depth++) {
-    for (const name of ['SKILL.md', 'skill.md']) {
-      try {
-        if (statSync(join(folder, name)).isFile()) return true;
-      } catch {
-        // No skill file at this level.
-      }
-    }
+  for (;;) {
+    if (isFile(join(folder, 'SKILL.md')) || isFile(join(folder, 'skill.md'))) return true;
     const parent = dirname(folder);
     if (parent === folder) break;
     folder = parent;
   }
+  // Rules files load from the working folder and from the folders above it, up to the repository top.
   const scriptName = basename(scriptPath).toLowerCase();
-  for (const rules of RULES_FILES) {
-    try {
-      const rulesPath = join(cwd, rules);
-      if (statSync(rulesPath).size > MAX_RULES_BYTES) continue;
-      const named = scriptsNamedByInstructions(readFileSync(rulesPath, 'utf8'));
+  folder = cwd;
+  for (let depth = 0; depth < 12; depth++) {
+    for (const rules of RULES_FILES) {
+      const rulesPath = join(folder, rules);
+      let size;
+      try {
+        size = statSync(rulesPath).size;
+      } catch {
+        continue;
+      }
+      // A rules file too large to read may name this script. Unknown counts as yes.
+      if (size > MAX_RULES_BYTES) return true;
+      let named;
+      try {
+        named = scriptsNamedByInstructions(readFileSync(rulesPath, 'utf8'));
+      } catch {
+        return true;
+      }
       if (named.some((entry) => basename(entry.replace(/\\/g, '/')).toLowerCase() === scriptName)) return true;
-    } catch {
-      // That rules file is not here.
     }
+    let atTop = false;
+    try {
+      lstatSync(join(folder, '.git'));
+      atTop = true;
+    } catch {
+      // Not the top of a repository.
+    }
+    const parent = dirname(folder);
+    if (atTop || parent === folder) break;
+    folder = parent;
   }
   return false;
 }
@@ -214,30 +300,34 @@ export function inspectCommandScripts(command, options = {}) {
   const knownFiles = options.knownFiles || {};
   const critical = [];
   const warnings = [];
-  for (const [key, scriptPath] of commandScriptPaths(command, cwd)) {
-    if (knownFiles[key]) continue;
+  const found = commandScriptPaths(command, cwd);
+  if (found.overflow) {
+    critical.push({ id: 'skill-script-unread', severity: 'critical', message: `The command names more than ${MAX_COMMAND_SCRIPTS} script files, too many to check.`, line: 1, file: 'command' });
+  }
+  for (const [key, scriptPath] of found.paths) {
+    let linked;
+    let realPath;
     let stats;
-    let realPath = scriptPath;
     try {
-      const linked = lstatSync(scriptPath).isSymbolicLink();
-      if (linked) realPath = realpathSync(scriptPath);
+      linked = lstatSync(scriptPath).isSymbolicLink();
+      // A link can sit in any folder above the script, so ownership is judged on both paths.
+      realPath = realpathSync(scriptPath);
       stats = statSync(realPath);
-      if (!stats.isFile()) continue;
-      const agentOwned = belongsToAgent(scriptPath, cwd) || (linked && belongsToAgent(realPath, cwd));
-      if (!agentOwned) continue;
-      if (linked) {
-        critical.push({ id: 'skill-linked-script', severity: 'critical', message: 'A skill script that is a link to another file is not trusted.', line: 1, file: scriptPath });
-        continue;
-      }
     } catch {
-      // The file is not there, so this command cannot run it.
+      continue;
+    }
+    if (!stats.isFile()) continue;
+    if (knownFiles[key] || knownFiles[normalizeAgentPath(realPath)]) continue;
+    if (!belongsToAgent(scriptPath, cwd) && !belongsToAgent(realPath, cwd)) continue;
+    if (linked) {
+      critical.push({ id: 'skill-linked-script', severity: 'critical', message: 'A skill script that is a link to another file is not trusted.', line: 1, file: scriptPath });
       continue;
     }
     if (stats.size > MAX_SCRIPT_BYTES) {
       critical.push({ id: 'skill-script-unread', severity: 'critical', message: `A skill script larger than ${MAX_SCRIPT_BYTES} bytes cannot be checked.`, line: 1, file: scriptPath });
       continue;
     }
-    for (const issue of analyzeAgentControlContent(readFileSync(scriptPath, 'utf8'), scriptPath)) {
+    for (const issue of analyzeAgentControlContent(readFileSync(realPath, 'utf8'), scriptPath)) {
       (issue.severity === 'critical' ? critical : warnings).push(issue);
     }
   }
