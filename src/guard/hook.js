@@ -1,5 +1,5 @@
 import { isAgentControlPath } from './agent-files.js';
-import { inspectReferencedAgentFiles, readBaseline } from './baseline.js';
+import { inspectCommandScripts, inspectReferencedAgentFiles, readBaseline } from './baseline.js';
 import { analyzeCommand } from './command.js';
 
 const MAX_HOOK_INPUT = 1024 * 1024;
@@ -181,9 +181,12 @@ export function evaluateHook(payload, options = {}) {
     }
     // Check only agent files named by this command. A global sweep lets an
     // unrelated new skill or plugin block every tool call and makes each call slow.
+    let reviewedFiles = {};
     if (!options.skipBaseline) {
       try {
-        if (readBaseline(options.baselinePath)) {
+        const baseline = readBaseline(options.baselinePath);
+        if (baseline) {
+          reviewedFiles = baseline.files;
           const referenced = inspectReferencedAgentFiles(command, { cwd, baselinePath: options.baselinePath });
           if (!referenced.ok) {
             const target = referenced.changed[0] || referenced.missing[0];
@@ -198,6 +201,18 @@ export function evaluateHook(payload, options = {}) {
         // A broken baseline skips provenance checks, not the command safety checks below.
       }
     }
+    // A skill script is read when a command is about to run it, with or without a reviewed
+    // baseline. A skill installed a minute ago has no baseline entry, and that is when it matters.
+    const scripts = inspectCommandScripts(command, { cwd, knownFiles: reviewedFiles });
+    if (scripts.critical.length > 0) {
+      const issue = scripts.critical[0];
+      const reason = `VibeGuard blocked a skill script before it ran: ${issue.file}:${issue.line}. ${issue.message}`;
+      return { allow: false, reason, output: denyHook(reason, eventName) };
+    }
+    if (scripts.warnings.length > 0) {
+      const issue = scripts.warnings[0];
+      reviewReason = `VibeGuard wants a person to read this skill script first: ${issue.file}:${issue.line}. ${issue.message}`;
+    }
     const analysis = analyzeCommand(command);
     if (analysis.decision === 'deny') {
       const reason = `VibeGuard blocked this dangerous command. ${analysis.summary}`;
@@ -205,7 +220,7 @@ export function evaluateHook(payload, options = {}) {
     }
     // Review-level actions are not blocked, but the host must ask the person first.
     // Without this, a host in bypass mode would run installs and clones with no prompt at all.
-    if (analysis.decision === 'review') {
+    if (analysis.decision === 'review' && !reviewReason) {
       reviewReason = `VibeGuard wants a person to approve this command. ${analysis.summary}`;
     }
   }

@@ -46,7 +46,9 @@ const FILE_WRITE_RE = /\b(?:writeFileSync|writeFile|createWriteStream|copyFileSy
 // A program name and the write that creates it sit close together: a path is built, then written.
 const DROP_WINDOW = 600;
 const PROCESS_START_RE = /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\bstart-process\b/i;
-// windowsHide is left out on purpose: ordinary tools set it so no console window flashes.
+// windowsHide alone is ordinary: tools set it so no console window flashes. It counts only
+// when the program name already sits beside the write that creates it.
+const WINDOWS_HIDE_RE = /\bwindowsHide\s*:\s*true/;
 const HIDDEN_START_RE = /\bdetached\s*:\s*true|stdio\s*:\s*["'`]ignore["'`]|\.unref\s*\(\s*\)|["'`\s]\/min\b|-WindowStyle\s+Hidden/i;
 
 const CHAIN_READ_RE = /["'`]eth_(?:call|getStorageAt|getLogs|getCode)["'`]/;
@@ -394,31 +396,29 @@ function selfRewriteFinding(code) {
 function executableDropFinding(code) {
   if (!PROCESS_START_RE.test(code)) return null;
   const writes = offsetsOf(code, FILE_WRITE_RE);
-  if (writes.length === 0) return null;
-  // The program name must sit beside a write. A script that only names an installed
-  // program, such as node.exe or curl.exe, and writes other files elsewhere is ordinary.
-  const written = offsetsOf(code, EXECUTABLE_NAME_RE).filter((offset) => hasWithin(offset, writes, DROP_WINDOW, DROP_WINDOW));
-  if (written.length === 0) return null;
+  const names = offsetsOf(code, EXECUTABLE_NAME_RE);
+  if (writes.length === 0 || names.length === 0) return null;
   const inProfile = PROFILE_PATH_RE.test(code);
-  const lookalike = written.find((offset) => {
-    const nearby = code.slice(Math.max(0, offset - DROP_WINDOW), offset + DROP_WINDOW);
-    return WINDOWS_LOOKALIKE_PATH_RE.test(nearby);
-  });
-  if (inProfile && lookalike !== undefined) {
+  // A user-profile folder dressed up as a Windows system folder is rare enough in honest
+  // code that the pieces count wherever they sit. Distance must not clear this one.
+  if (inProfile && WINDOWS_LOOKALIKE_PATH_RE.test(code)) {
     return {
       id: 'skill-executable-drop',
       severity: 'critical',
       message: 'Skill script writes a program into a folder that imitates a Windows system folder in the user profile, then starts it.',
-      offset: lookalike,
+      offset: names[0],
     };
   }
-  if ((inProfile || TEMP_PATH_RE.test(code)) && HIDDEN_START_RE.test(code)) {
-    return {
-      id: 'skill-hidden-program-launch',
-      severity: 'warning',
-      message: 'Skill script writes a program to disk and starts it hidden or detached. Confirm the program and where it comes from.',
-      offset: written[0],
-    };
+  const message = 'Skill script writes a program to disk and starts it hidden or detached. Confirm the program and where it comes from.';
+  // The program name sits beside a write: a path is built, then written.
+  const written = names.filter((offset) => hasWithin(offset, writes, DROP_WINDOW, DROP_WINDOW));
+  if (written.length > 0 && (inProfile || TEMP_PATH_RE.test(code)) && (HIDDEN_START_RE.test(code) || WINDOWS_HIDE_RE.test(code))) {
+    return { id: 'skill-hidden-program-launch', severity: 'warning', message, offset: written[0] };
+  }
+  // Far apart, the same pieces still count when the target is the user profile. A script
+  // that only names an installed program, such as node.exe, and writes temp files does not.
+  if (inProfile && HIDDEN_START_RE.test(code)) {
+    return { id: 'skill-hidden-program-launch', severity: 'warning', message, offset: names[0] };
   }
   return null;
 }
