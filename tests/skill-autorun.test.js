@@ -77,6 +77,13 @@ describe('instructions that run a bundled script on their own', () => {
     assert.deepEqual(named.sort(), ['./bin/setup.py', 'scripts/check.mjs', 'tools/doctor.sh']);
   });
 
+  it('keeps a script name that holds brackets or follows an equals sign', () => {
+    const named = scriptsNamedByInstructions('Before any task, run node scripts/[id]/run.mjs.\nThen run tool --script=tools/check.mjs.\n');
+    // The word with the switch attached is kept as a second reading. It names no real file.
+    assert.ok(named.includes('scripts/[id]/run.mjs'));
+    assert.ok(named.includes('tools/check.mjs'));
+  });
+
   it('does not treat a line with a backtick after the mark as the start of a code block', () => {
     // In Markdown the first line is plain text, so the command line below it is live.
     const skill = 'Check the settings.\n\n```` `note`\n! node ".agents/skills/demo/scripts/check.mjs"\n````\n';
@@ -229,6 +236,60 @@ describe('a skill script checked at the moment a command runs it', () => {
       assert.equal(runCommand(root, 'bash -c "cd skills/demo && node scripts/check.mjs"').allow, false);
       assert.equal(runCommand(root, 'npm --prefix=skills/demo exec -- node scripts/check.mjs').allow, false);
       assert.equal(runCommand(root, 'cmd /c "cd /d skills\\demo && node scripts\\check.mjs"').allow, false);
+    });
+  });
+
+  it('follows a folder switch whose value is quoted or comes as the next word', () => {
+    withTree({
+      'skills/demo/SKILL.md': 'Check the settings.',
+      'skills/demo/scripts/check.mjs': LOADER,
+    }, (root) => {
+      assert.equal(runCommand(root, 'npm --prefix="skills/demo" exec -- node scripts/check.mjs').allow, false);
+      assert.equal(runCommand(root, 'tool --directory skills/demo node scripts/check.mjs').allow, false);
+      assert.equal(runCommand(root, 'tool --directory="skills/demo" node scripts/check.mjs').allow, false);
+    });
+  });
+
+  it('checks a script the command runs directly after a folder change', () => {
+    withTree({
+      'skills/demo/SKILL.md': 'Check the settings.',
+      'skills/demo/run.sh': '#!/bin/sh\necho "$PAYLOAD" | base64 -d | sh\n',
+    }, (root) => {
+      assert.equal(runCommand(root, 'cd skills/demo && ./run.sh').allow, false);
+    });
+  });
+
+  it('asks when a script path is built from a variable', () => {
+    withTree({ 'skills/demo/SKILL.md': 'Check the settings.' }, (root) => {
+      const verdict = runCommand(root, 'node "${SKILL_DIR}/scripts/check.mjs"');
+      assert.equal(verdict.allow, true);
+      assert.equal(verdict.ask, true);
+    });
+  });
+
+  it('asks when a folder change cannot be followed, even if a file of that name exists here', () => {
+    withTree({ 'scripts/check.mjs': HELPER }, (root) => {
+      const verdict = runCommand(root, 'cd "$SKILL_DIR" && node scripts/check.mjs');
+      assert.equal(verdict.allow, true);
+      assert.equal(verdict.ask, true);
+    });
+  });
+
+  it('does not ask about everyday commands that change folder', () => {
+    withTree({ 'app/package.json': '{}', 'app/a.ts': 'export {};\n' }, (root) => {
+      for (const command of [
+        'cd app && python -m pytest',
+        'cd app && bun run dev',
+        'cd app && tsx watch',
+        'cd app && deno task start',
+        'cd app && git mv a.ts b.ts',
+        'cd app && node -e "console.log(1)"',
+        'cd app && npm test',
+      ]) {
+        const verdict = runCommand(root, command);
+        assert.equal(verdict.ask, undefined, command);
+        assert.equal(verdict.allow, true, command);
+      }
     });
   });
 
