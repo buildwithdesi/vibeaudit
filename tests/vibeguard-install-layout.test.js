@@ -115,4 +115,29 @@ describe('VibeGuard installed runtime', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('the hook denies when its runtime is missing, as it is mid-update or after a failed copy', () => {
+    const root = mkdtempSync(join(tmpdir(), 'vibeguard-runtime-missing-test-'));
+    try {
+      mkdirSync(join(root, 'bin'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'bin', 'vibeguard-hook.js'), join(root, 'bin', 'vibeguard-hook.js'));
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\r\n');
+      const hook = spawnSync(process.execPath, [join(root, 'bin', 'vibeguard-hook.js')], {
+        cwd: root,
+        env: isolatedEnv(root),
+        encoding: 'utf8',
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'git status' },
+        }),
+      });
+      assert.equal(hook.status, 2, 'a missing runtime must block, not pass the call through');
+      assert.match(hook.stderr, /failed closed/);
+      const answer = JSON.parse(hook.stdout);
+      assert.equal(answer.hookSpecificOutput.permissionDecision, 'deny');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
