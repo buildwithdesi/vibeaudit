@@ -235,7 +235,10 @@ describe('a skill script checked at the moment a command runs it', () => {
     }, (root) => {
       assert.equal(runCommand(root, 'bash -c "cd skills/demo && node scripts/check.mjs"').allow, false);
       assert.equal(runCommand(root, 'npm --prefix=skills/demo exec -- node scripts/check.mjs').allow, false);
-      assert.equal(runCommand(root, 'cmd /c "cd /d skills\\demo && node scripts\\check.mjs"').allow, false);
+      // Backslash paths are folders only on Windows. Elsewhere the same text names no file.
+      if (process.platform === 'win32') {
+        assert.equal(runCommand(root, 'cmd /c "cd /d skills\\demo && node scripts\\check.mjs"').allow, false);
+      }
     });
   });
 
