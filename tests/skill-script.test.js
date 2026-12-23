@@ -76,9 +76,12 @@ describe('skill script behaviour checks', () => {
       assert.deepEqual(ids(helper), []);
     });
 
-    it('does not flag a comment that describes the technique', () => {
+    it('keeps a match that sits in a comment, as a warning and not a block', () => {
       const helper = `const ICON = '${BLOB}';\n// A loader would call eval(Buffer.from(ICON, 'base64').toString()) here.\nexport const size = ICON.length;\n`;
-      assert.deepEqual(ids(helper), []);
+      const found = analyzeSkillScript(helper, SCRIPT);
+      assert.deepEqual(found.map((finding) => finding.id), ['skill-encoded-loader']);
+      assert.equal(found[0].severity, 'warning');
+      assert.match(found[0].message, /reads as a comment/);
     });
 
     it('flags decode-and-run one-liners in Python, PowerShell and shell', () => {
@@ -93,7 +96,38 @@ describe('skill script behaviour checks', () => {
     it('does not flag ordinary decoding in Python, PowerShell and shell', () => {
       assert.deepEqual(ids('import base64\ndata = base64.b64decode(text)\nprint(len(data))\n', 'skills/a/run.py'), []);
       assert.deepEqual(ids('$bytes = [Convert]::FromBase64String($text)\nSet-Content out.bin $bytes\n', 'skills/a/run.ps1'), []);
-      assert.deepEqual(ids('#!/bin/sh\nbase64 -d input.txt > output.bin\n# echo x | base64 -d | sh\n', 'skills/a/run.sh'), []);
+      assert.deepEqual(ids('#!/bin/sh\nbase64 -d input.txt > output.bin\n', 'skills/a/run.sh'), []);
+    });
+  });
+
+  describe('tricks that hide live code from the comment reader', () => {
+    const run = "eval(Buffer.from(P, 'base64').toString());";
+    const blob = `const P = '${BLOB}';\n`;
+    const cases = {
+      'a pattern that contains comment marks': `${blob}const r = /[/*]/; ${run} /* */\n`,
+      'a pattern after an if condition': `${blob}if (x) /[/*]/.test(y); ${run} /* */\n`,
+      'a string that contains comment marks after a division': `${blob}var s = (1) / 2 + "a/b/*"; ${run} var t = "*/";\n`,
+      'an object literal, a division and a string': `${blob}x = {} / 2 + "a/b/*"; ${run} "*/";\n`,
+      'a counter, a division and a string': `${blob}i++ / 2 + "a/b/*"; ${run} "*/";\n`,
+      'a nested template that holds comment marks': `${blob}const a = \`\${\`//\`}\`; ${run}\n`,
+      'a line comment ended by a bare carriage return': `${blob}// note\r${run}\n`,
+      'a line comment ended by a Unicode line separator': `${blob}// note\u2028${run}\n`,
+      'an opening comment mark that never closes': `${blob}const m = "x"; /* ${run}\n`,
+    };
+    for (const [name, source] of Object.entries(cases)) {
+      it(`still blocks behind ${name}`, () => {
+        assert.equal(severityOf(source, 'skill-encoded-loader'), 'critical');
+      });
+    }
+
+    it('finds the real pair behind thousands of decoy calls', () => {
+      const decoys = 'atob(x);'.repeat(5000) + ' '.repeat(5000);
+      assert.equal(severityOf(`${blob}${decoys}${run}\n`, 'skill-encoded-loader'), 'critical');
+    });
+
+    it('keeps a shell one-liner behind a comment mark as a warning', () => {
+      const found = analyzeSkillScript('#!/bin/sh\n# echo x | base64 -d | sh\n', 'skills/a/run.sh');
+      assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'warning']]);
     });
   });
 
@@ -167,6 +201,16 @@ describe('skill script behaviour checks', () => {
         '  const bytes = hexToBytes((await reply.json()).result);',
         '  return bytes.map((value, index) => value ^ KEY[index % KEY.length]);',
         '}',
+      ].join('\n');
+      assert.deepEqual(ids(lookup), ['skill-chain-address-lookup']);
+    });
+
+    it('asks for review when the reply is XORed with a fixed byte', () => {
+      const lookup = [
+        "const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [call, 'latest'] });",
+        "const reply = await fetch('https://rpc.example.invalid', { method: 'POST', body });",
+        "const bytes = Buffer.from((await reply.json()).result.slice(2), 'hex');",
+        'const url = Buffer.from(bytes.map((b) => b ^ 0x5a)).toString();',
       ].join('\n');
       assert.deepEqual(ids(lookup), ['skill-chain-address-lookup']);
     });
