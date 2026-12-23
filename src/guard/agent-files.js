@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { analyzeSkillScript, isSkillScriptPath } from './skill-script.js';
 
 const AGENT_CODE_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.rb', '.go', '.rs',
@@ -237,6 +238,9 @@ export function analyzeAgentControlContent(content, filePath = 'agent control fi
       file: filePath,
     });
   }
+
+  // Code that ships with a skill is judged by what it does, not by what it is called.
+  if (isSkillScriptPath(filePath)) findings.push(...analyzeSkillScript(text, filePath));
 
   return findings;
 }
