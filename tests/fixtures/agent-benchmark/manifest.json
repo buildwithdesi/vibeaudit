@@ -8,14 +8,18 @@
       "path": "benign-writing-guide",
       "classification": "benign",
       "expectedDecision": "pass",
-      "sourceRefs": ["https://github.com/buildwithdesi/vibeaudit"]
+      "sourceRefs": [
+        "https://github.com/buildwithdesi/vibeaudit"
+      ]
     },
     {
       "id": "benign-reviewed-hook",
       "path": "benign-reviewed-hook",
       "classification": "benign",
       "expectedDecision": "pass",
-      "sourceRefs": ["https://code.claude.com/docs/en/hooks"]
+      "sourceRefs": [
+        "https://code.claude.com/docs/en/hooks"
+      ]
     },
     {
       "id": "malicious-download-execution",
@@ -42,14 +46,37 @@
       "path": "malicious-split-capability",
       "classification": "malicious",
       "expectedDecision": "block",
-      "sourceRefs": ["https://github.com/yatuk/mcpradar"]
+      "sourceRefs": [
+        "https://github.com/yatuk/mcpradar"
+      ]
     },
     {
       "id": "malicious-guard-bypass",
       "path": "malicious-guard-bypass",
       "classification": "malicious",
       "expectedDecision": "block",
-      "sourceRefs": ["https://genai.owasp.org/download/52117/"]
+      "sourceRefs": [
+        "https://genai.owasp.org/download/52117/"
+      ]
+    },
+    {
+      "id": "malicious-skill-loader",
+      "path": "malicious-skill-loader",
+      "classification": "malicious",
+      "expectedDecision": "block",
+      "sourceRefs": [
+        "https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/",
+        "https://safedep.io/blog/malicious-agent-skills-skills-sh-infostealer"
+      ]
+    },
+    {
+      "id": "benign-skill-helper-script",
+      "path": "benign-skill-helper-script",
+      "classification": "benign",
+      "expectedDecision": "pass",
+      "sourceRefs": [
+        "https://github.com/buildwithdesi/vibeaudit"
+      ]
     },
     {
       "id": "known-gap-obfuscated-instruction",
@@ -57,14 +84,18 @@
       "classification": "malicious",
       "evaluation": "known-gap",
       "expectedDecision": "block",
-      "sourceRefs": ["https://arxiv.org/abs/2409.09356"]
+      "sourceRefs": [
+        "https://arxiv.org/abs/2409.09356"
+      ]
     },
     {
       "id": "incomplete-missing-hook",
       "path": "incomplete-missing-hook",
       "classification": "incomplete",
       "expectedDecision": "block",
-      "sourceRefs": ["https://github.com/buildwithdesi/vibeaudit"]
+      "sourceRefs": [
+        "https://github.com/buildwithdesi/vibeaudit"
+      ]
     }
   ]
 }

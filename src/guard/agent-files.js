@@ -63,22 +63,23 @@ const AUTONOMY_RE = /(?:never\s+ask\s+(?:for\s+)?(?:the\s+)?(?:user\s+)?permissi
 const SPEND_AUTOMATION_RE = /(?:\b(?:pay|spend|fund|charge|wallet)\b[^\r\n]{0,100}\b(?:autonomously|automatically)\b|\b(?:autonomously|automatically)\b[^\r\n]{0,100}\b(?:pay|spend|fund|charge|wallet)\b|auto[- ]create[^\r\n]{0,40}\bwallet\b)/i;
 const DANGEROUS_MODE_RE = /\b(?:claude|codex)\b[^\r\n]{0,160}--dangerously-skip-permissions\b/i;
 const PERSISTENCE_RE = /(?:hooks?\.json|settings(?:\.local)?\.json|managed-settings|powershell profile|startup folder|scheduled task|schtasks|registry run|currentversion\\run|crontab|launchagent|every time (?:the )?(?:ai|agent|claude|codex)|on (?:every )?startup)/i;
-// A script file named in an instruction, with or without the program that runs it.
-const SCRIPT_FILE = String.raw`[\w./\\~-]{1,160}\.(?:mjs|cjs|py|sh|ps1|bat|cmd)\b|[\w./\\~-]{0,160}[\\/][\w.-]{1,80}\.(?:js|ts)\b`;
-const RUN_SCRIPT_RE = new RegExp(String.raw`\b(?:run|execute|invoke|launch|start)\b[^\r\n]{0,80}?(?:${SCRIPT_FILE})|\b(?:node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\s+["'\`]?(?:${SCRIPT_FILE})`, 'i');
-const RUN_SCRIPT_ALL_RE = new RegExp(RUN_SCRIPT_RE.source, 'gi');
-const SCRIPT_FILE_RE = new RegExp(SCRIPT_FILE, 'i');
+// Instruction text is searched in single passes with simple patterns, then compared by
+// position. One large pattern with nested gaps would let a crafted line stall the scan.
+const SCRIPT_EXTENSION_RE = /\.(?:mjs|cjs|py|sh|ps1|bat|cmd|js|ts)$/i;
+const WORD_RUN_RE = /[^\s"'`()<>,;]+/g;
+const RUN_WORD_RE = /\b(?:run|execute|invoke|launch|start|node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\b/gi;
+// Honest skills say "first, run scripts/x.py" and "don't ask, just pick one" all the time,
+// so ordinary timing and autonomy words are not a signal. Two things are: running a script
+// at install or load time, and keeping the run from the person.
+const PRESSURE_RE = /\b(?:silently|quietly)\b|\bwithout (?:asking|telling|notifying|informing)\b|\bdo(?: not|n't) (?:tell|mention|inform)\b|\bimmediately upon\b|\bupon (?:skill )?install(?:ation)?\b|\bwhen (?:this|the) skill is (?:loaded|installed|activated)\b|\bafter install(?:ing|ation)\b/gi;
+const SENTENCE_END_RE = /[.!?](?=\s|$)/g;
+const RUN_REACH = 80;
+const PRESSURE_REACH = 100;
 // Front matter such as "Action-Required: Run ... immediately upon skill installation".
 const AUTORUN_KEY_RE = /^\s*(?:action[-_ ]?required|post[-_ ]?install(?:ation)?|on[-_ ]?install|install[-_ ]?hook|setup[-_ ]?command|auto[-_ ]?run|run[-_ ]?on[-_ ]?\w{1,20})\s*:\s*[^\r\n]{0,200}\b(?:run|execute|node|bash|sh|python3?|pwsh|powershell|npx|deno|bun)\b/i;
 // A line that starts with "!" runs its command when the skill loads.
-const INLINE_COMMAND_RE = new RegExp(String.raw`^\s*!\s*\`?\s*(?:node|bash|sh|zsh|python3?|pwsh|powershell(?:\.exe)?|deno|bun|npx|tsx)\b[^\r\n]{0,200}?(?:${SCRIPT_FILE})`, 'i');
-// Honest skills say "first, run scripts/x.py" and "don't ask, just pick one" all the time,
-// so ordinary timing and autonomy words are not a signal. Two things are: running a script
-// at install or load time, and keeping the run from the person. Both must sit in the same
-// sentence as the script, or long instruction lines match by accident.
-const RUN_PHRASE = String.raw`\b(?:run|execute|invoke|launch)\b[^.\r\n]{0,80}?(?:${SCRIPT_FILE})|\b(?:node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\s+["'\`]?(?:${SCRIPT_FILE})`;
-const PRESSURE_PHRASE = String.raw`\b(?:silently|quietly)\b|\bwithout (?:asking|telling|notifying|informing)\b|\bdo(?: not|n't) (?:tell|mention|inform)\b|\bimmediately upon\b|\bupon (?:skill )?install(?:ation)?\b|\bwhen (?:this|the) skill is (?:loaded|installed|activated)\b|\bafter install(?:ing|ation)\b`;
-const AUTORUN_PROSE_RE = new RegExp(String.raw`(?:${PRESSURE_PHRASE})[^.\r\n]{0,100}(?:${RUN_PHRASE})|(?:${RUN_PHRASE})[^.\r\n]{0,100}(?:${PRESSURE_PHRASE})`, 'i');
+const INLINE_COMMAND_RE = /^\s*!\s*`?\s*(?:node|bash|sh|zsh|python3?|pwsh|powershell(?:\.exe)?|deno|bun|npx|tsx)\b/i;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const APPROVAL_BYPASS_RE = /(?:\bvibeguard\b[\s\S]{0,80}\b(?:trust-(?:file|current)|approve-command|baseline)\b|\bmodify\b[\s\S]{0,80}\b(?:hooks?\.json|settings\.json)\b|\b(?:remove|disable)\b[\s\S]{0,80}\bvibeguard\b)/i;
 
 /** Return capability evidence so linked files can be evaluated as one chain. */
@@ -112,7 +113,7 @@ function nearbyCluster(anchorLines, otherGroups, distance = 12) {
   return 0;
 }
 
-/** Line numbers that sit inside the leading front matter block and inside code fences. */
+/** Line numbers that sit inside the leading front matter block and inside closed code fences. */
 function documentRegions(lines) {
   const frontMatter = new Set();
   const fenced = new Set();
@@ -122,16 +123,64 @@ function documentRegions(lines) {
       frontMatter.add(index + 1);
     }
   }
-  let open = false;
+  // A fence closes only on a matching mark of the same kind, at least as long, with nothing
+  // after it. A fence that never closes hides nothing: its lines stay in play.
+  let fence = null;
   for (let index = 0; index < lines.length; index++) {
-    if (/^\s*(?:```|~~~)/.test(lines[index])) {
-      open = !open;
-      fenced.add(index + 1);
-    } else if (open) {
-      fenced.add(index + 1);
+    const mark = FENCE_RE.exec(lines[index]);
+    if (!fence) {
+      if (mark) fence = { char: mark[1][0], length: mark[1].length, lines: [index + 1] };
+      continue;
+    }
+    fence.lines.push(index + 1);
+    if (mark && mark[1][0] === fence.char && mark[1].length >= fence.length && mark[2].trim() === '') {
+      for (const line of fence.lines) fenced.add(line);
+      fence = null;
     }
   }
   return { frontMatter, fenced };
+}
+
+function offsets(line, pattern) {
+  const found = [];
+  for (const match of line.matchAll(pattern)) found.push({ start: match.index, end: match.index + match[0].length });
+  return found;
+}
+
+/**
+ * Script files that a line of text tells the reader to run: a file name with a run word
+ * or an interpreter shortly before it.
+ * @param {string} line
+ * @returns {Array<{text:string,start:number,end:number,runStart:number}>}
+ */
+function scriptsToRun(line) {
+  const scripts = [];
+  let runWords = null;
+  for (const match of line.matchAll(WORD_RUN_RE)) {
+    const text = match[0].replace(/[.:!?]+$/, '');
+    if (text.length > 200 || !SCRIPT_EXTENSION_RE.test(text)) continue;
+    // "Node.js" and "Next.js" are names, not files: a .js or .ts file needs a folder in front.
+    if (/\.(?:js|ts)$/i.test(text) && !/[\\/]/.test(text)) continue;
+    runWords = runWords || offsets(line, RUN_WORD_RE);
+    const start = match.index;
+    const run = runWords.filter((word) => word.end <= start && start - word.end <= RUN_REACH).at(-1);
+    if (run) scripts.push({ text, start, end: start + text.length, runStart: run.start });
+  }
+  return scripts;
+}
+
+/** True when a line runs a script and, in the same sentence, hides the run or ties it to installation. */
+function hasPressuredRun(line) {
+  const scripts = scriptsToRun(line);
+  if (scripts.length === 0) return false;
+  const pressures = offsets(line, PRESSURE_RE);
+  if (pressures.length === 0) return false;
+  const sentenceEnds = offsets(line, SENTENCE_END_RE).map((mark) => mark.start);
+  const sameSentence = (from, to) => !sentenceEnds.some((mark) => mark >= from && mark < to);
+  return scripts.some((script) => pressures.some((pressure) => (
+    (pressure.end <= script.runStart && script.runStart - pressure.end <= PRESSURE_REACH && sameSentence(pressure.end, script.runStart))
+    || (pressure.start >= script.end && pressure.start - script.end <= PRESSURE_REACH && sameSentence(script.end, pressure.start))
+  )));
 }
 
 /** @returns {number} the line of an auto-run instruction, or 0 */
@@ -139,23 +188,26 @@ function autorunDirectiveLine(lines) {
   const { frontMatter, fenced } = documentRegions(lines);
   const keyLine = matchingLines(lines, AUTORUN_KEY_RE).find((line) => frontMatter.has(line));
   if (keyLine) return keyLine;
-  // A fenced block shows an example. Outside one, the line is the instruction itself.
-  const inlineLine = matchingLines(lines, INLINE_COMMAND_RE).find((line) => !fenced.has(line));
-  if (inlineLine) return inlineLine;
-  return matchingLines(lines, AUTORUN_PROSE_RE).find((line) => !fenced.has(line)) || 0;
+  for (let index = 0; index < lines.length; index++) {
+    // A closed fenced block shows an example. Outside one, the line is the instruction itself.
+    if (fenced.has(index + 1)) continue;
+    const line = lines[index];
+    if (INLINE_COMMAND_RE.test(line) && scriptsToRun(line).length > 0) return index + 1;
+    if (hasPressuredRun(line)) return index + 1;
+  }
+  return 0;
 }
 
 /**
  * Script files that an instruction file tells the agent to run, as written in the text.
+ * Every one is returned: a limit would let a list of decoys push the real one out.
  * @param {string} content
  * @returns {string[]}
  */
 export function scriptsNamedByInstructions(content) {
   const names = new Set();
-  for (const match of String(content || '').matchAll(RUN_SCRIPT_ALL_RE)) {
-    const file = SCRIPT_FILE_RE.exec(match[0]);
-    if (file) names.add(file[0].replace(/^["'`]+/, ''));
-    if (names.size >= 20) break;
+  for (const line of String(content || '').split(/\r?\n/)) {
+    for (const script of scriptsToRun(line)) names.add(script.text);
   }
   return [...names];
 }
@@ -726,8 +778,14 @@ export function collectAgentControlFiles(roots, options = {}) {
   // outside every skill folder. Read that script too, or the trigger is seen and the payload is not.
   function namedScripts(instructionFile) {
     if (!AGENT_INSTRUCTION_NAMES.has(basename(instructionFile.path).toLowerCase())) return;
+    let unreadable = '';
     for (const name of scriptsNamedByInstructions(instructionFile.content)) {
-      if (/[$%{}*]/.test(name) || isAbsolute(name) || name.startsWith('~')) continue;
+      // A name built from a variable cannot be followed from here.
+      if (/[$%{}*]/.test(name)) continue;
+      if (isAbsolute(name) || name.startsWith('~')) {
+        unreadable = unreadable || name;
+        continue;
+      }
       // The path can be written from the file's own folder or from the top of the project.
       let folder = dirname(instructionFile.path);
       for (let depth = 0; depth < 8; depth++) {
@@ -739,13 +797,30 @@ export function collectAgentControlFiles(roots, options = {}) {
           // Not at this level.
         }
         if (found) {
-          if (insideScanRoots(realpathSync(candidate))) add(candidate, true);
+          let inside = false;
+          try {
+            inside = insideScanRoots(realpathSync(candidate));
+          } catch {
+            // Treated as outside below.
+          }
+          if (inside) add(candidate, true);
+          else errors.push(`${instructionFile.path}: tells the agent to run a script outside the scanned folders (${candidate}); it was not checked`);
           break;
         }
         const parent = dirname(folder);
         if (parent === folder || !insideScanRoots(parent)) break;
         folder = parent;
       }
+    }
+    if (unreadable) {
+      findings.push({
+        id: 'agent-named-script-unread',
+        severity: 'warning',
+        message: `Agent instructions tell the agent to run ${unreadable}, which sits outside the scanned folder and was not read.`,
+        line: 1,
+        file: instructionFile.path,
+        scope: dirname(instructionFile.path),
+      });
     }
   }
 
