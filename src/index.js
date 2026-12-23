@@ -65,9 +65,12 @@ async function runRules(fileSource, rules, deep, config = {}) {
     } catch {
       // Never let context collection break a scan.
     }
-    const applicableRules = file._agentControl
-      ? rules.filter((rule) => rule.controlPlane)
-      : rules;
+    // Code bundled inside a skill is someone else's package: only the rules written for it run.
+    const applicableRules = file._bundledDependency
+      ? rules.filter((rule) => rule.bundledDependencies)
+      : file._agentControl
+        ? rules.filter((rule) => rule.controlPlane)
+        : rules;
     for (const rule of applicableRules) {
       if (pathDisabledFor(config, rule.id, file.relativePath)) continue;
       try {
