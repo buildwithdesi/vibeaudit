@@ -5,6 +5,8 @@ import { join, extname, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { normalizeConfig } from './config.js';
 import { isAgentControlPath } from './guard/agent-files.js';
+import { MAX_BUNDLED_CODE_FILES, isHiddenSkillCode, isInsideSkill, skillRootsFromPaths } from './guard/skill-paths.js';
+import { isSkillScriptPath } from './guard/skill-script.js';
 import { findTrustedExecutable } from './trusted-tools.js';
 
 /**
@@ -209,9 +211,18 @@ export async function* fetchRepoFiles(owner, repo, { branch = 'HEAD', commitSha 
     throw new Error('GitHub truncated the repository tree. Remote scan stopped instead of reporting partial coverage.');
   }
 
+  // A folder that holds SKILL.md is a skill. Code it ships in its own node_modules, dist
+  // or build folder is read too: this is where a published malicious skill kept its loader.
+  const blobs = (treeData.tree || []).filter((item) => item.type === 'blob');
+  const skillRoots = skillRootsFromPaths(blobs.map((item) => item.path));
+  const hiddenSkillCode = new Set(blobs.filter((item) => isHiddenSkillCode(item.path, skillRoots, IGNORE_DIRS)).map((item) => item.path));
+  if (hiddenSkillCode.size > MAX_BUNDLED_CODE_FILES) {
+    throw new Error(`Skills in this repository bundle more than ${MAX_BUNDLED_CODE_FILES} code files in node_modules, dist or build. Remote scan stopped instead of reporting partial coverage.`);
+  }
+
   // Filter to scannable files.
-  const files = (treeData.tree || []).filter((item) => {
-    if (item.type !== 'blob') return false;
+  const files = blobs.filter((item) => {
+    if (hiddenSkillCode.has(item.path)) return true;
     // Skip ignored directories.
     const parts = item.path.split('/');
     if (parts.some((p) => IGNORE_DIRS.has(p))) return false;
@@ -243,7 +254,9 @@ export async function* fetchRepoFiles(owner, repo, { branch = 'HEAD', commitSha 
       relativePath: file.path,
       content,
       lines: content.split('\n'),
-      _agentControl: isAgentControlPath(file.path),
+      _agentControl: hiddenSkillCode.has(file.path) || isAgentControlPath(file.path),
+      _skillCode: isSkillScriptPath(file.path) && isInsideSkill(file.path, skillRoots),
+      _bundledDependency: hiddenSkillCode.has(file.path),
       _snapshot: snapshot,
     };
   }
@@ -296,15 +309,27 @@ export async function* fetchRepoFilesTarball(owner, repo, { branch = 'HEAD', com
   const res = await fetch(`${repoApiBase(owner, repo)}/tarball/${snapshot}`, { headers, redirect: 'follow' });
   if (!res.ok) throw makeApiError(res, await res.text());
   const tar = gunzipSync(Buffer.from(await res.arrayBuffer()));
+  // GitHub tarballs wrap everything in one top-level "<owner>-<repo>-<sha>/" directory.
+  const inRepo = (entryPath) => entryPath.split('/').slice(1).join('/');
+  // First pass over the names only, to learn which folders are skills (see fetchRepoFiles).
+  const skillRoots = skillRootsFromPaths([...readTarEntries(tar)].map((entry) => inRepo(entry.path)));
+  let hiddenSkillFiles = 0;
   for (const entry of readTarEntries(tar)) {
-    // GitHub tarballs wrap everything in one top-level "<owner>-<repo>-<sha>/" directory.
-    const relativePath = entry.path.split('/').slice(1).join('/');
+    const relativePath = inRepo(entry.path);
     if (!relativePath) continue;
     const parts = relativePath.split('/');
-    if (parts.some((p) => IGNORE_DIRS.has(p))) continue;
+    const hiddenSkillCode = isHiddenSkillCode(relativePath, skillRoots, IGNORE_DIRS);
+    if (hiddenSkillCode) {
+      hiddenSkillFiles += 1;
+      if (hiddenSkillFiles > MAX_BUNDLED_CODE_FILES) {
+        throw new Error(`Skills in this repository bundle more than ${MAX_BUNDLED_CODE_FILES} code files in node_modules, dist or build. Remote scan stopped instead of reporting partial coverage.`);
+      }
+    } else if (parts.some((p) => IGNORE_DIRS.has(p))) {
+      continue;
+    }
     const name = parts[parts.length - 1];
     const ext = extname(name).toLowerCase();
-    if (!(SCAN_EXTENSIONS.has(ext) || ALWAYS_SCAN.has(name) || isAgentControlPath(relativePath))) continue;
+    if (!(hiddenSkillCode || SCAN_EXTENSIONS.has(ext) || ALWAYS_SCAN.has(name) || isAgentControlPath(relativePath))) continue;
     if (entry.size > 2 * 1024 * 1024) {
       throw new Error(`Scannable file exceeds the 2 MB safety limit: ${relativePath}. Remote scan stopped instead of reporting partial coverage.`);
     }
@@ -314,7 +339,9 @@ export async function* fetchRepoFilesTarball(owner, repo, { branch = 'HEAD', com
       relativePath,
       content,
       lines: content.split('\n'),
-      _agentControl: isAgentControlPath(relativePath),
+      _agentControl: hiddenSkillCode || isAgentControlPath(relativePath),
+      _skillCode: isSkillScriptPath(relativePath) && isInsideSkill(relativePath, skillRoots),
+      _bundledDependency: hiddenSkillCode,
       _snapshot: snapshot,
     };
   }

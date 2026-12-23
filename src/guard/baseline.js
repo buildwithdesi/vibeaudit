@@ -100,14 +100,16 @@ export function inspectAgentBaseline(options = {}) {
   }
 
   // Folder-level findings follow the same rule as file findings: shown on a forced review,
-  // or when something inside that folder is new or changed since the reviewed baseline.
+  // when something inside that folder is new or changed, or when nothing inside it was ever
+  // reviewed. The last case covers a folder that holds only files this scan cannot read.
   const unreviewed = [...added, ...changed].map((filePath) => normalizeAgentPath(filePath));
+  const reviewed = Object.keys(baseline?.files || {});
   for (const issue of scan.findings) {
     const scope = normalizeAgentPath(issue.scope || issue.file);
     const anchor = normalizeAgentPath(issue.file);
-    if (options.forceReview || unreviewed.some((filePath) => filePath === anchor || filePath.startsWith(`${scope}/`))) {
-      suspicious.push(issue);
-    }
+    const touched = unreviewed.some((filePath) => filePath === anchor || filePath.startsWith(`${scope}/`));
+    const neverReviewed = !reviewed.some((filePath) => filePath === anchor || filePath.startsWith(`${scope}/`));
+    if (options.forceReview || touched || neverReviewed) suspicious.push(issue);
   }
 
   return {

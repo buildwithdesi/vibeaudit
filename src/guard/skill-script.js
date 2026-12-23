@@ -59,6 +59,10 @@ const OUTBOUND_SEND_RE = /method\s*:\s*["'`](?:POST|PUT)["'`]|\bhttps?\s*\.\s*re
 const CONFIG_ONLY_PACKAGE_RE = /(?:^|\/)node_modules\/@(?:tsconfig|types)\/[^/]+\/.*\.(?:js|mjs|cjs)$/;
 
 const COMMENT_NOTE = 'The match sits in text that reads as a comment. Confirm it is not live code.';
+const UNSURE_NOTE = 'The file could not be read reliably enough to tell code from comments, so the match is treated as live code.';
+// Constructs that let a line starting with # be part of a string: Python triple quotes,
+// PowerShell here-strings and shell here-documents.
+const HASH_STRING_BLOCK_RE = /"""|'''|@["']|<</;
 
 // Words after which a slash starts a regular expression, not a division.
 const REGEX_PREFIX_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
@@ -87,6 +91,7 @@ function blank(segment) {
   return segment.replace(/[^\n\r\u2028\u2029]/g, ' ');
 }
 
+/** @returns {[number, boolean]} the index after the string, and whether its closing quote was found */
 function endOfQuoted(text, start, quote) {
   let index = start + 1;
   while (index < text.length) {
@@ -95,20 +100,20 @@ function endOfQuoted(text, start, quote) {
       index += 2;
       continue;
     }
-    if (char === quote) return index + 1;
-    if (isLineTerminator(char)) return index;
+    if (char === quote) return [index + 1, true];
+    if (isLineTerminator(char)) return [index, false];
     index += 1;
   }
-  return text.length;
+  return [text.length, false];
 }
 
-/** Index after a regular expression that starts at `start`, or -1 when the line ends first. */
+/** @returns {[number, boolean]} where the read stopped, and whether a closing slash was found */
 function endOfRegex(text, start) {
   let index = start + 1;
   let inClass = false;
   while (index < text.length) {
     const char = text[index];
-    if (isLineTerminator(char)) return -1;
+    if (isLineTerminator(char)) return [index, false];
     if (char === '\\') {
       index += 2;
       continue;
@@ -120,31 +125,39 @@ function endOfRegex(text, start) {
     } else if (char === '/') {
       index += 1;
       while (index < text.length && isWordCode(text.charCodeAt(index))) index += 1;
-      return index;
+      return [index, true];
     }
     index += 1;
   }
-  return -1;
+  return [text.length, false];
 }
 
 /**
  * Blank out comments so a note about a technique is not read as the technique.
  * Offsets and line breaks stay where they were. Strings are left alone.
  *
- * This is a reader, not a parser, and a crafted file can fool it. So its output only
- * decides how sure a finding is. A match that survives in the raw text is still reported.
+ * This is a reader, not a parser, and a crafted file can fool it. `uncertain` is true
+ * when it met something it could not place: a slash that could be a division or a
+ * pattern, a string or comment that never closes, brackets that do not pair up.
+ * A caller must not let an uncertain reading lower the weight of a match.
  * @param {string} text
+ * @returns {{code:string,uncertain:boolean}}
  */
-export function blankScriptComments(text) {
+export function readScriptComments(text) {
   let out = '';
   let kept = 0;
   let index = 0;
+  let uncertain = false;
   const templateBraces = [];
   const parens = [];
   let regexAllowed = true;
   // After a closing brace or ++ / --, a slash can be a division or a regular expression.
   let ambiguous = false;
   let word = '';
+  // Each failed search is remembered, so a file built from thousands of unclosed marks is
+  // still read in one pass instead of one pass per mark.
+  let noBlockClose = false;
+  let noRegexBefore = 0;
 
   const emit = (from, to) => {
     out += text.slice(kept, from) + blank(text.slice(from, to));
@@ -175,6 +188,7 @@ export function blankScriptComments(text) {
       }
       cursor += 1;
     }
+    uncertain = true;
     return text.length;
   };
 
@@ -185,7 +199,9 @@ export function blankScriptComments(text) {
       continue;
     }
     if (char === '"' || char === "'") {
-      index = endOfQuoted(text, index, char);
+      const [end, closed] = endOfQuoted(text, index, char);
+      if (!closed) uncertain = true;
+      index = end;
       after(false);
       continue;
     }
@@ -203,10 +219,12 @@ export function blankScriptComments(text) {
         continue;
       }
       if (next === '*') {
-        const close = text.indexOf('*/', index + 2);
+        const close = noBlockClose ? -1 : text.indexOf('*/', index + 2);
         // No closing mark: a real script would not run like this, so the reader has lost
         // its place inside a string or pattern. Leave the rest readable.
         if (close === -1) {
+          noBlockClose = true;
+          uncertain = true;
           index += 2;
           continue;
         }
@@ -214,14 +232,20 @@ export function blankScriptComments(text) {
         index = close + 2;
         continue;
       }
-      if (regexAllowed) {
-        const end = endOfRegex(text, index);
+      if (ambiguous) uncertain = true;
+      if (regexAllowed && index >= noRegexBefore) {
+        const [end, closed] = endOfRegex(text, index);
         // In an unsure spot, a "pattern" that swallows a quote is more likely a division
         // followed by a string. Reading it as a pattern would lose track of that string.
-        if (end !== -1 && !(ambiguous && /["'`]/.test(text.slice(index, end)))) {
+        if (closed && !(ambiguous && /["'`]/.test(text.slice(index, end)))) {
           index = end;
           after(false);
           continue;
+        }
+        if (!closed) {
+          // A slash where a pattern must start, with no end on its line.
+          noRegexBefore = end;
+          uncertain = true;
         }
       }
       index += 1;
@@ -243,6 +267,7 @@ export function blankScriptComments(text) {
       parens.push(CONDITION_WORDS.has(word));
       after(true);
     } else if (char === ')') {
+      if (parens.length === 0) uncertain = true;
       // Only the bracket that closes if (...) or while (...) can be followed by a pattern.
       after(parens.pop() === true);
     } else if (char === '{') {
@@ -265,7 +290,13 @@ export function blankScriptComments(text) {
     }
     index += 1;
   }
-  return out + text.slice(kept);
+  if (templateBraces.length > 0 || parens.length > 0) uncertain = true;
+  return { code: out + text.slice(kept), uncertain };
+}
+
+/** @param {string} text */
+export function blankScriptComments(text) {
+  return readScriptComments(text).code;
 }
 
 function blankHashComments(text) {
@@ -425,19 +456,22 @@ function encodedOneLinerFinding(pattern) {
 
 /**
  * Run each check on the comment-free text first. A match found only in the raw text is
- * kept as a warning: the comment reader can be fooled, and a fooled reader must never
- * turn a real finding into a clean result.
+ * never dropped: the comment reader can be fooled, and a fooled reader must not turn a
+ * real finding into a clean result. When the reader was sure of what it read, such a
+ * match becomes a warning. When it was not, the match keeps its full weight.
  */
-function runChecks(text, code, checks) {
+function runChecks(text, reading, checks) {
   const results = [];
   for (const check of checks) {
-    const live = check(code);
+    const live = check(reading.code);
     if (live) {
       results.push(live);
       continue;
     }
-    const raw = code === text ? null : check(text);
-    if (raw) results.push({ ...raw, severity: 'warning', message: `${raw.message} ${COMMENT_NOTE}` });
+    const raw = reading.code === text ? null : check(text);
+    if (!raw) continue;
+    if (reading.uncertain) results.push({ ...raw, message: `${raw.message} ${UNSURE_NOTE}` });
+    else results.push({ ...raw, severity: 'warning', message: `${raw.message} ${COMMENT_NOTE}` });
   }
   return results;
 }
@@ -465,7 +499,7 @@ export function analyzeSkillScript(content, filePath = 'skill script') {
 
   let results = [];
   if (JS_EXTENSIONS.has(extension)) {
-    results = runChecks(text, blankScriptComments(text), [
+    results = runChecks(text, readScriptComments(text), [
       encodedLoaderFinding,
       selfRewriteFinding,
       executableDropFinding,
@@ -476,7 +510,8 @@ export function analyzeSkillScript(content, filePath = 'skill script') {
     const oneLiner = extension === '.py'
       ? PYTHON_ENCODED_EXEC_RE
       : extension === '.ps1' || extension === '.psm1' ? POWERSHELL_ENCODED_EXEC_RE : SHELL_ENCODED_EXEC_RE;
-    results = runChecks(text, blankHashComments(text), [encodedOneLinerFinding(oneLiner)]);
+    const reading = { code: blankHashComments(text), uncertain: HASH_STRING_BLOCK_RE.test(text) };
+    results = runChecks(text, reading, [encodedOneLinerFinding(oneLiner)]);
   }
   for (const result of results) {
     findings.push({

@@ -4,11 +4,12 @@ export const agentControlInjection = {
   id: 'agent-control-injection',
   name: 'Poisoned Agent Control File',
   severity: 'critical',
-  description: 'Detects concealed download, credential theft, persistence, or guard bypass instructions in AI control files.',
+  description: 'Detects concealed download, credential theft, persistence, or guard bypass instructions in AI control files, and loader behaviour in skill scripts.',
   controlPlane: true,
+  bundledDependencies: true,
 
   check(file) {
-    if (!isAgentControlPath(file.relativePath)) return [];
+    if (!isAgentControlPath(file.relativePath) && !file._skillCode) return [];
     return analyzeAgentControlContent(file.content, file.relativePath).map((issue) => ({
       ruleId: 'agent-control-injection',
       ruleName: 'Poisoned Agent Control File',

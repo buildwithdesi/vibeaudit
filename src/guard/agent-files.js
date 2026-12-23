@@ -2,13 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { AGENT_CODE_EXTENSIONS, MAX_BUNDLED_CODE_FILES, SKILL_BINARY_EXTENSIONS, isDeclarationFile } from './skill-paths.js';
 import { analyzeSkillScript, isSkillScriptPath } from './skill-script.js';
-
-const AGENT_CODE_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.rb', '.go', '.rs',
-  '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.fish', '.bat', '.cmd',
-  '.vbs', '.wsf',
-]);
 
 const AGENT_INSTRUCTION_NAMES = new Set([
   'skill.md',
@@ -40,9 +35,6 @@ const SKILL_HOME_FOLDERS = ['.claude', '.codex', '.agents', '.cursor', '.gemini'
 const SKILL_HOMES = String.raw`(?:\.claude|\.codex|\.agents|\.cursor|\.gemini|\.windsurf|\.kilocode|\.opencode|\.config\/opencode|\.codeium\/windsurf)`;
 const IN_SKILLS_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}\/(?:[^/]+\/)*skills\/`);
 const IN_SKILL_HOME_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}(?:\/|$)`);
-// Packages bundled with a skill are read as code only. The limit keeps a hostile tree from stalling a scan.
-const BUNDLED_CODE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
-const MAX_BUNDLED_CODE_FILES = 2000;
 
 const AGENT_CONFIG_NAMES = new Set([
   '.claude.json',
@@ -283,8 +275,13 @@ export function collectAgentControlFiles(roots, options = {}) {
   const seen = new Set();
   let limitReached = false;
   let scanRoots = null;
+  // Folders already read through a link, by real path, so a loop of links ends.
+  const followed = new Set();
+  const binaries = new Map();
+  const scriptedSkills = new Set();
+  const outerPackages = [];
 
-  // Real paths of the folders this scan covers, so a link that lands inside them is not reported.
+  // Real paths of the folders this scan covers.
   function insideScanRoots(target) {
     if (!scanRoots) {
       scanRoots = [];
@@ -300,18 +297,43 @@ export function collectAgentControlFiles(roots, options = {}) {
     return scanRoots.some((root) => normalized === root || normalized.startsWith(`${root.replace(/\/$/, '')}/`));
   }
 
-  // A skill folder can be a link to another folder. Its files load like any other skill,
-  // so a link that leaves the scanned folders is a hole in the scan, not a detail.
-  function linkedSkillFolder(linkPath) {
+  /**
+   * A link inside a skill loads like any other file, so its target is read as part of that
+   * skill. Being inside a scanned folder does not prove the target was read: only a walk does.
+   * A target outside the scanned folders is not read. It is reported, and the scan is incomplete.
+   * @returns {string} the real path to read, or '' when there is nothing to read
+   */
+  function linkTarget(linkPath) {
     let target;
     try {
       target = realpathSync(linkPath);
     } catch {
       // A dead link loads nothing.
-      return;
+      return '';
     }
-    if (insideScanRoots(target)) return;
-    errors.push(`${linkPath}: link inside a skill points outside the scanned folders (${target}); its contents were not checked`);
+    if (!insideScanRoots(target)) {
+      errors.push(`${linkPath}: link inside a skill points outside the scanned folders (${target}); its contents were not checked`);
+      return '';
+    }
+    const key = normalizeAgentPath(target);
+    if (followed.has(key)) return '';
+    followed.add(key);
+    return target;
+  }
+
+  function isFolder(entryPath) {
+    try {
+      return statSync(entryPath).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  // A compiled program cannot be read as text. Say that it is there instead of passing over it.
+  function noteBinary(filePath, owner) {
+    const record = binaries.get(owner) || { first: filePath, count: 0 };
+    record.count += 1;
+    binaries.set(owner, record);
   }
 
   // Packages shipped inside a skill never pass a package manager, so no dependency check
@@ -322,7 +344,7 @@ export function collectAgentControlFiles(roots, options = {}) {
       severity: 'warning',
       message: 'Skill ships its own node_modules folder. No package check covers it. Confirm each bundled package against the public registry.',
       line: 1,
-      file: join(skillRoot, 'SKILL.md'),
+      file: skillRoot ? join(skillRoot, 'SKILL.md') : packagesPath,
       scope: packagesPath,
     });
     let count = 0;
@@ -337,18 +359,31 @@ export function collectAgentControlFiles(roots, options = {}) {
         continue;
       }
       for (const entry of entries) {
-        const child = join(folder, entry.name);
-        if (entry.isSymbolicLink()) continue;
-        if (entry.isDirectory()) {
-          if (entry.name !== '.git') pending.push(child);
-        } else if (entry.isFile() && BUNDLED_CODE_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-          count += 1;
-          if (count > maxBundledFiles) {
-            errors.push(`${packagesPath}: more than ${maxBundledFiles} bundled code files; the rest were not checked`);
-            return;
-          }
-          add(child, true);
+        let child = join(folder, entry.name);
+        let folderEntry = entry.isDirectory();
+        if (entry.isSymbolicLink()) {
+          child = linkTarget(child);
+          if (!child) continue;
+          folderEntry = isFolder(child);
+        } else if (!folderEntry && !entry.isFile()) {
+          continue;
         }
+        if (folderEntry) {
+          pending.push(child);
+          continue;
+        }
+        const extension = extname(child).toLowerCase();
+        if (SKILL_BINARY_EXTENSIONS.has(extension)) {
+          noteBinary(child, skillRoot || packagesPath);
+          continue;
+        }
+        if (!AGENT_CODE_EXTENSIONS.has(extension) || isDeclarationFile(child)) continue;
+        count += 1;
+        if (count > maxBundledFiles) {
+          errors.push(`${packagesPath}: more than ${maxBundledFiles} bundled code files; the rest were not checked`);
+          return;
+        }
+        add(child, true);
       }
     }
   }
@@ -483,39 +518,96 @@ export function collectAgentControlFiles(roots, options = {}) {
     // A folder that holds SKILL.md is a skill wherever it sits, and its scripts load with it.
     const holdsSkill = !authorityOnly && entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === 'skill.md');
     const currentSkill = holdsSkill ? entryPath : skillRoot;
+    const inSkillsTree = Boolean(currentSkill) || IN_SKILLS_RE.test(`${normalizeAgentPath(entryPath)}/`);
     for (const entry of entries) {
       if (limitReached) break;
-      const child = join(entryPath, entry.name);
+      let child = join(entryPath, entry.name);
+      let folderEntry = entry.isDirectory();
+      let viaLink = false;
       if (entry.isSymbolicLink()) {
         if (isAgentControlPath(child) || ['.claude', '.codex', '.agents'].includes(entry.name.toLowerCase())) {
           errors.push(`${child}: symbolic links are not trusted agent files`);
-        } else if (currentSkill || IN_SKILLS_RE.test(`${normalizeAgentPath(child)}/`)) {
-          linkedSkillFolder(child);
-        }
-        continue;
-      }
-      if (entry.isDirectory()) {
-        const directoryName = entry.name.toLowerCase();
-        const inAgentTree = Boolean(currentSkill) || IN_SKILL_HOME_RE.test(normalizeAgentPath(child));
-        if (directoryName === 'node_modules') {
-          if (currentSkill) bundledPackages(child, currentSkill);
           continue;
         }
-        if (['.git', '.next', 'coverage'].includes(directoryName)) continue;
-        if (!inAgentTree && ['dist', 'build'].includes(directoryName)) continue;
-        if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
-        if (authorityOnly && ['scripts', 'assets', 'references', 'templates', 'examples', 'archive', 'tests', 'test', 'fixtures', 'scratch'].includes(entry.name.toLowerCase())) continue;
-        walk(child, currentSkill);
-      } else if (entry.isFile()) {
-        if (isAgentControlPath(child)) add(child);
-        else if (currentSkill) add(child, true);
+        if (!inSkillsTree) continue;
+        child = linkTarget(child);
+        if (!child) continue;
+        folderEntry = isFolder(child);
+        viaLink = true;
+      } else if (!folderEntry && !entry.isFile()) {
+        continue;
       }
+      if (folderEntry) {
+        const directoryName = entry.name.toLowerCase();
+        if (directoryName === 'node_modules') {
+          if (authorityOnly) continue;
+          if (inSkillsTree) bundledPackages(child, currentSkill);
+          else outerPackages.push(child);
+          continue;
+        }
+        // Inside a skill nothing is skipped: a folder with a harmless name is where a loader would hide.
+        if (!inSkillsTree) {
+          if (['.git', '.next', 'coverage'].includes(directoryName)) continue;
+          if (!IN_SKILL_HOME_RE.test(normalizeAgentPath(child)) && ['dist', 'build'].includes(directoryName)) continue;
+        }
+        if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
+        if (authorityOnly && ['scripts', 'assets', 'references', 'templates', 'examples', 'archive', 'tests', 'test', 'fixtures', 'scratch'].includes(directoryName)) continue;
+        // Content reached through a link belongs to the skill that links to it.
+        walk(child, viaLink ? (currentSkill || child) : currentSkill);
+        continue;
+      }
+      const extension = extname(child).toLowerCase();
+      const owner = currentSkill || (viaLink ? dirname(child) : '');
+      if (owner && SKILL_BINARY_EXTENSIONS.has(extension)) {
+        noteBinary(child, owner);
+      } else if (!viaLink && isAgentControlPath(child)) {
+        add(child);
+      } else if (owner) {
+        add(child, true);
+      } else {
+        continue;
+      }
+      if (currentSkill && AGENT_CODE_EXTENSIONS.has(extension)) scriptedSkills.add(currentSkill);
     }
   }
 
   for (const root of roots) walk(root);
   for (const file of [...files]) referencedHookScripts(file);
+
+  for (const [owner, record] of binaries) {
+    findings.push({
+      id: 'skill-bundled-binary',
+      severity: 'warning',
+      message: `Skill ships ${record.count === 1 ? 'a compiled program' : `${record.count} compiled programs`} that cannot be read as text, for example ${basename(record.first)}. Confirm where each one comes from.`,
+      line: 1,
+      file: record.first,
+      scope: owner,
+    });
+  }
+  // Node looks for packages in every folder above a script. In a downloaded skill repository,
+  // a node_modules folder above the skill is reachable by the skill and was not read here.
+  for (const packagesPath of outerPackages) {
+    const parent = normalizeAgentPath(dirname(packagesPath));
+    for (const skill of scriptedSkills) {
+      const normalizedSkill = normalizeAgentPath(skill);
+      if (IN_SKILL_HOME_RE.test(normalizedSkill) || !normalizedSkill.startsWith(`${parent}/`)) continue;
+      findings.push({
+        id: 'skill-outer-packages-unread',
+        severity: 'warning',
+        message: `Scripts in this skill can load packages from ${packagesPath}, which this scan did not read.`,
+        line: 1,
+        file: join(skill, 'SKILL.md'),
+        scope: skill,
+      });
+      break;
+    }
+  }
   return { files, errors, findings };
+}
+
+/** True for a path inside an agent's skills folder. @param {string} filePath */
+export function isSkillsTreePath(filePath) {
+  return IN_SKILLS_RE.test(`${normalizeAgentPath(filePath)}/`);
 }
 
 /**

@@ -125,6 +125,28 @@ describe('skill script behaviour checks', () => {
       assert.equal(severityOf(`${blob}${decoys}${run}\n`, 'skill-encoded-loader'), 'critical');
     });
 
+    it('reads a file made of unclosed marks in one pass', () => {
+      for (const unit of ['/[', '/* ', '(1)/"', '}/x ']) {
+        const started = Date.now();
+        analyzeSkillScript(unit.repeat(200000), SCRIPT);
+        assert.ok(Date.now() - started < 4000, `${JSON.stringify(unit)} repeated must not stall the scan`);
+      }
+    });
+
+    it('keeps full weight for a raw match when the file could not be read reliably', () => {
+      // The unclosed quote on the first line is what makes the reading unreliable.
+      const source = `${blob}const title = 'it's fine';\n// ${run}\n`;
+      const found = analyzeSkillScript(source, SCRIPT);
+      assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'critical']]);
+      assert.match(found[0].message, /could not be read reliably/);
+    });
+
+    it('keeps full weight for a Python one-liner when a block string could hide it', () => {
+      const source = 'text = """\n# """; exec(base64.b64decode(PAYLOAD))\n';
+      const found = analyzeSkillScript(source, 'skills/a/run.py');
+      assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'critical']]);
+    });
+
     it('keeps a shell one-liner behind a comment mark as a warning', () => {
       const found = analyzeSkillScript('#!/bin/sh\n# echo x | base64 -d | sh\n', 'skills/a/run.sh');
       assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'warning']]);
