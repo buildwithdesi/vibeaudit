@@ -147,9 +147,12 @@ describe('skill script behaviour checks', () => {
       assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'critical']]);
     });
 
-    it('keeps a shell one-liner behind a comment mark as a warning', () => {
-      const found = analyzeSkillScript('#!/bin/sh\n# echo x | base64 -d | sh\n', 'skills/a/run.sh');
-      assert.deepEqual(found.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'warning']]);
+    it('counts a shell or PowerShell one-liner wherever it sits, comment marks included', () => {
+      const shell = analyzeSkillScript('#!/bin/sh\n# echo x | base64 -d | sh\n', 'skills/a/run.sh');
+      assert.deepEqual(shell.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'critical']]);
+      // In PowerShell, #> ends a block comment and the rest of the line runs.
+      const powershell = analyzeSkillScript('<#\n#> iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)))\n', 'skills/a/run.ps1');
+      assert.deepEqual(powershell.map((finding) => [finding.id, finding.severity]), [['skill-encoded-loader', 'critical']]);
     });
   });
 
@@ -206,6 +209,32 @@ describe('skill script behaviour checks', () => {
     it('does not flag a script that runs an installed program', () => {
       const helper = "import { spawnSync } from 'node:child_process';\nconst result = spawnSync('ffmpeg.exe', ['-version']);\nconsole.log(result.status);\n";
       assert.deepEqual(ids(helper), []);
+    });
+
+    it('does not flag a script that names an installed program and writes other files', () => {
+      // Shapes taken from two real, honest skill scripts that an earlier version flagged.
+      const testFile = [
+        "import { spawnSync } from 'node:child_process';",
+        "import { mkdtempSync, writeFileSync } from 'node:fs';",
+        "import { tmpdir } from 'node:os';",
+        'const node = "C:\\\\Program Files\\\\nodejs\\\\node.exe";',
+        "const expected = { cmd: node, opts: { stdio: 'inherit', windowsHide: true } };",
+        ...Array.from({ length: 40 }, (_, index) => `const filler${index} = ${index};`),
+        "const dir = mkdtempSync(tmpdir() + '/probe-');",
+        "writeFileSync(dir + '/probe.mjs', 'export {}');",
+        "spawnSync(process.execPath, [dir + '/probe.mjs'], { windowsHide: true });",
+      ].join('\n');
+      assert.deepEqual(ids(testFile), []);
+      const fetcher = [
+        "import { execFile } from 'node:child_process';",
+        "import { writeFile } from 'node:fs/promises';",
+        'const names = process.platform === "win32" ? ["curl.exe", "curl"] : ["curl"];',
+        ...Array.from({ length: 40 }, (_, index) => `const filler${index} = ${index};`),
+        'await execFileAsync(names[0], args, { windowsHide: true });',
+        'const cache = process.env.TEMP;',
+        "await writeFile(cache + '/manual.md', manual, 'utf8');",
+      ].join('\n');
+      assert.deepEqual(ids(fetcher), []);
     });
 
     it('does not flag a report written to a temp folder', () => {

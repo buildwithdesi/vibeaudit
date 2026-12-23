@@ -37,14 +37,17 @@ const SELF_ALIAS_RE = new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w
 const WRITE_FIRST_ARGUMENT = String.raw`\b(?:writeFileSync|writeFile|appendFileSync|appendFile|truncateSync|truncate|unlinkSync|unlink|rmSync|rm|createWriteStream)\s*\(\s*`;
 const WRITE_SECOND_ARGUMENT = String.raw`\b(?:copyFileSync|copyFile|renameSync|rename)\s*\(\s*[^,()\n]{1,200},\s*`;
 
-const EXECUTABLE_NAME_RE = /\.(?:exe|scr|dll|com|msi|pif)["'`]/i;
+const EXECUTABLE_NAME_RE = /\.(?:exe|scr|dll|com|msi|pif)["'`]/gi;
 const PROFILE_PATH_RE = /LOCALAPPDATA|APPDATA|ProgramData|AppData[\\/]+(?:Local|Roaming)|Start Menu[\\/]+Programs[\\/]+Startup/i;
 const TEMP_PATH_RE = /\btmpdir\s*\(|\bTEMP\b|\bTMP\b/;
 // join(env.LOCALAPPDATA, 'Microsoft', 'Windows', ...) and the same path written with slashes.
 const WINDOWS_LOOKALIKE_PATH_RE = /Microsoft[\\/"'`,\s]{1,12}Windows\b/i;
-const FILE_WRITE_RE = /\b(?:writeFileSync|writeFile|createWriteStream|copyFileSync|copyFile|appendFileSync|appendFile|renameSync)\s*\(/;
+const FILE_WRITE_RE = /\b(?:writeFileSync|writeFile|createWriteStream|copyFileSync|copyFile|appendFileSync|appendFile|renameSync)\s*\(/g;
+// A program name and the write that creates it sit close together: a path is built, then written.
+const DROP_WINDOW = 600;
 const PROCESS_START_RE = /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(|\bstart-process\b/i;
-const HIDDEN_START_RE = /\bdetached\s*:\s*true|\bwindowsHide\s*:\s*true|stdio\s*:\s*["'`]ignore["'`]|\.unref\s*\(\s*\)|["'`\s]\/min\b|-WindowStyle\s+Hidden/i;
+// windowsHide is left out on purpose: ordinary tools set it so no console window flashes.
+const HIDDEN_START_RE = /\bdetached\s*:\s*true|stdio\s*:\s*["'`]ignore["'`]|\.unref\s*\(\s*\)|["'`\s]\/min\b|-WindowStyle\s+Hidden/i;
 
 const CHAIN_READ_RE = /["'`]eth_(?:call|getStorageAt|getLogs|getCode)["'`]/;
 const CHAIN_LIBRARY_RE = /["'`](?:ethers|viem|web3|wagmi|hardhat|@ethersproject\/[\w-]+)["'`]/;
@@ -60,9 +63,6 @@ const CONFIG_ONLY_PACKAGE_RE = /(?:^|\/)node_modules\/@(?:tsconfig|types)\/[^/]+
 
 const COMMENT_NOTE = 'The match sits in text that reads as a comment. Confirm it is not live code.';
 const UNSURE_NOTE = 'The file could not be read reliably enough to tell code from comments, so the match is treated as live code.';
-// Constructs that let a line starting with # be part of a string: Python triple quotes,
-// PowerShell here-strings and shell here-documents.
-const HASH_STRING_BLOCK_RE = /"""|'''|@["']|<</;
 
 // Words after which a slash starts a regular expression, not a division.
 const REGEX_PREFIX_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
@@ -299,10 +299,6 @@ export function blankScriptComments(text) {
   return readScriptComments(text).code;
 }
 
-function blankHashComments(text) {
-  return text.replace(/^[ \t]*#[^\n\r]*/gm, blank);
-}
-
 /** Every match offset, in ascending order. Nothing is dropped: a cap would let padding hide the real match. */
 function offsetsOf(text, pattern) {
   const offsets = [];
@@ -396,15 +392,24 @@ function selfRewriteFinding(code) {
 }
 
 function executableDropFinding(code) {
-  const name = EXECUTABLE_NAME_RE.exec(code);
-  if (!name || !FILE_WRITE_RE.test(code) || !PROCESS_START_RE.test(code)) return null;
+  if (!PROCESS_START_RE.test(code)) return null;
+  const writes = offsetsOf(code, FILE_WRITE_RE);
+  if (writes.length === 0) return null;
+  // The program name must sit beside a write. A script that only names an installed
+  // program, such as node.exe or curl.exe, and writes other files elsewhere is ordinary.
+  const written = offsetsOf(code, EXECUTABLE_NAME_RE).filter((offset) => hasWithin(offset, writes, DROP_WINDOW, DROP_WINDOW));
+  if (written.length === 0) return null;
   const inProfile = PROFILE_PATH_RE.test(code);
-  if (inProfile && WINDOWS_LOOKALIKE_PATH_RE.test(code)) {
+  const lookalike = written.find((offset) => {
+    const nearby = code.slice(Math.max(0, offset - DROP_WINDOW), offset + DROP_WINDOW);
+    return WINDOWS_LOOKALIKE_PATH_RE.test(nearby);
+  });
+  if (inProfile && lookalike !== undefined) {
     return {
       id: 'skill-executable-drop',
       severity: 'critical',
       message: 'Skill script writes a program into a folder that imitates a Windows system folder in the user profile, then starts it.',
-      offset: name.index,
+      offset: lookalike,
     };
   }
   if ((inProfile || TEMP_PATH_RE.test(code)) && HIDDEN_START_RE.test(code)) {
@@ -412,7 +417,7 @@ function executableDropFinding(code) {
       id: 'skill-hidden-program-launch',
       severity: 'warning',
       message: 'Skill script writes a program to disk and starts it hidden or detached. Confirm the program and where it comes from.',
-      offset: name.index,
+      offset: written[0],
     };
   }
   return null;
@@ -510,8 +515,9 @@ export function analyzeSkillScript(content, filePath = 'skill script') {
     const oneLiner = extension === '.py'
       ? PYTHON_ENCODED_EXEC_RE
       : extension === '.ps1' || extension === '.psm1' ? POWERSHELL_ENCODED_EXEC_RE : SHELL_ENCODED_EXEC_RE;
-    const reading = { code: blankHashComments(text), uncertain: HASH_STRING_BLOCK_RE.test(text) };
-    results = runChecks(text, reading, [encodedOneLinerFinding(oneLiner)]);
+    // Python, PowerShell and shell each have block strings and block comments that a line
+    // reader cannot follow, so comments are not removed: a match counts wherever it sits.
+    results = runChecks(text, { code: text, uncertain: true }, [encodedOneLinerFinding(oneLiner)]);
   }
   for (const result of results) {
     findings.push({

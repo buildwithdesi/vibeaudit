@@ -2,7 +2,15 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { AGENT_CODE_EXTENSIONS, MAX_BUNDLED_CODE_FILES, SKILL_BINARY_EXTENSIONS, isDeclarationFile } from './skill-paths.js';
+import {
+  AGENT_CODE_EXTENSIONS,
+  IN_SKILLS_RE,
+  IN_SKILL_HOME_RE,
+  MAX_BUNDLED_CODE_FILES,
+  SKILL_BINARY_EXTENSIONS,
+  SKILL_HOME_FOLDERS,
+  isCodeOrProgramName,
+} from './skill-paths.js';
 import { analyzeSkillScript, isSkillScriptPath } from './skill-script.js';
 
 const AGENT_INSTRUCTION_NAMES = new Set([
@@ -29,12 +37,6 @@ const DIRECT_AGENT_FILES = [
   'mcp.json',
   '.claude.json',
 ];
-
-// Folders where an agent keeps skills. A skill installer links or copies the same skill into several of them.
-const SKILL_HOME_FOLDERS = ['.claude', '.codex', '.agents', '.cursor', '.gemini', '.windsurf', '.kilocode', '.opencode'];
-const SKILL_HOMES = String.raw`(?:\.claude|\.codex|\.agents|\.cursor|\.gemini|\.windsurf|\.kilocode|\.opencode|\.config\/opencode|\.codeium\/windsurf)`;
-const IN_SKILLS_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}\/(?:[^/]+\/)*skills\/`);
-const IN_SKILL_HOME_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}(?:\/|$)`);
 
 const AGENT_CONFIG_NAMES = new Set([
   '.claude.json',
@@ -266,6 +268,8 @@ export function collectAgentControlFiles(roots, options = {}) {
   const maxFiles = options.maxFiles ?? 10000;
   const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
   const maxBundledFiles = options.maxBundledFiles ?? MAX_BUNDLED_CODE_FILES;
+  // A compiled program is hashed, not read. Past this size it is reported instead.
+  const maxBinaryBytes = options.maxBinaryBytes ?? 256 * 1024 * 1024;
   const knownFiles = options.knownFiles || {};
   const authorityOnly = options.authorityOnly === true;
   const includeStaging = options.includeStaging === true;
@@ -301,7 +305,7 @@ export function collectAgentControlFiles(roots, options = {}) {
    * A link inside a skill loads like any other file, so its target is read as part of that
    * skill. Being inside a scanned folder does not prove the target was read: only a walk does.
    * A target outside the scanned folders is not read. It is reported, and the scan is incomplete.
-   * @returns {string} the real path to read, or '' when there is nothing to read
+   * @returns {string} the real path of the target, or '' when there is nothing to read
    */
   function linkTarget(linkPath) {
     let target;
@@ -315,10 +319,29 @@ export function collectAgentControlFiles(roots, options = {}) {
       errors.push(`${linkPath}: link inside a skill points outside the scanned folders (${target}); its contents were not checked`);
       return '';
     }
-    const key = normalizeAgentPath(target);
-    if (followed.has(key)) return '';
-    followed.add(key);
     return target;
+  }
+
+  /**
+   * Call only when the folder is about to be read. A target marked earlier, then skipped,
+   * would make a second link to it look already read.
+   * @returns {boolean} false when this folder was already read through a link
+   */
+  function firstVisit(target) {
+    const key = normalizeAgentPath(target);
+    if (followed.has(key)) return false;
+    followed.add(key);
+    return true;
+  }
+
+  /**
+   * A linked file runs under the link's name, so its type cannot be read from one name alone.
+   * A script or program behind a link is reported instead of guessed at.
+   */
+  function linkedFile(linkPath, target) {
+    if (isCodeOrProgramName(linkPath) || isCodeOrProgramName(target)) {
+      errors.push(`${linkPath}: a link to a script or program inside a skill is not trusted (${target})`);
+    }
   }
 
   function isFolder(entryPath) {
@@ -329,11 +352,45 @@ export function collectAgentControlFiles(roots, options = {}) {
     }
   }
 
-  // A compiled program cannot be read as text. Say that it is there instead of passing over it.
+  // A compiled program cannot be read as text. Say that it is there, and hash it so a
+  // swapped file shows up against the reviewed baseline like any other change.
   function noteBinary(filePath, owner) {
     const record = binaries.get(owner) || { first: filePath, count: 0 };
     record.count += 1;
     binaries.set(owner, record);
+
+    const absolute = resolve(filePath);
+    const key = normalizeAgentPath(absolute);
+    if (seen.has(key)) return;
+    seen.add(key);
+    let stats;
+    try {
+      stats = statSync(absolute);
+    } catch (error) {
+      errors.push(`${absolute}: ${error.code || error.message}`);
+      return;
+    }
+    if (!stats.isFile()) return;
+    if (files.length >= maxFiles) {
+      if (!limitReached) errors.push(`agent file limit exceeded (${maxFiles})`);
+      limitReached = true;
+      return;
+    }
+    const record2 = { path: absolute, size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, content: null, binary: true };
+    const prior = knownFiles[key];
+    if (prior && prior.size === stats.size && prior.mtimeMs === stats.mtimeMs && prior.ctimeMs === stats.ctimeMs) {
+      files.push({ ...record2, hash: prior.sha256 });
+      return;
+    }
+    if (stats.size > maxBinaryBytes) {
+      errors.push(`${absolute}: compiled program exceeds ${maxBinaryBytes} bytes and was not hashed`);
+      return;
+    }
+    try {
+      files.push({ ...record2, hash: sha256(readFileSync(absolute)) });
+    } catch (error) {
+      errors.push(`${absolute}: ${error.code || error.message}`);
+    }
   }
 
   // Packages shipped inside a skill never pass a package manager, so no dependency check
@@ -362,9 +419,15 @@ export function collectAgentControlFiles(roots, options = {}) {
         let child = join(folder, entry.name);
         let folderEntry = entry.isDirectory();
         if (entry.isSymbolicLink()) {
-          child = linkTarget(child);
-          if (!child) continue;
-          folderEntry = isFolder(child);
+          const target = linkTarget(child);
+          if (!target) continue;
+          if (!isFolder(target)) {
+            linkedFile(child, target);
+            continue;
+          }
+          if (!firstVisit(target)) continue;
+          child = target;
+          folderEntry = true;
         } else if (!folderEntry && !entry.isFile()) {
           continue;
         }
@@ -377,7 +440,8 @@ export function collectAgentControlFiles(roots, options = {}) {
           noteBinary(child, skillRoot || packagesPath);
           continue;
         }
-        if (!AGENT_CODE_EXTENSIONS.has(extension) || isDeclarationFile(child)) continue;
+        // Declaration files are read too: a file named x.d.ts can hold runnable code.
+        if (!AGENT_CODE_EXTENSIONS.has(extension)) continue;
         count += 1;
         if (count > maxBundledFiles) {
           errors.push(`${packagesPath}: more than ${maxBundledFiles} bundled code files; the rest were not checked`);
@@ -530,9 +594,14 @@ export function collectAgentControlFiles(roots, options = {}) {
           continue;
         }
         if (!inSkillsTree) continue;
-        child = linkTarget(child);
-        if (!child) continue;
-        folderEntry = isFolder(child);
+        const target = linkTarget(child);
+        if (!target) continue;
+        if (!isFolder(target)) {
+          linkedFile(child, target);
+          continue;
+        }
+        child = target;
+        folderEntry = true;
         viaLink = true;
       } else if (!folderEntry && !entry.isFile()) {
         continue;
@@ -549,20 +618,20 @@ export function collectAgentControlFiles(roots, options = {}) {
         if (!inSkillsTree) {
           if (['.git', '.next', 'coverage'].includes(directoryName)) continue;
           if (!IN_SKILL_HOME_RE.test(normalizeAgentPath(child)) && ['dist', 'build'].includes(directoryName)) continue;
+          if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
         }
-        if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
         if (authorityOnly && ['scripts', 'assets', 'references', 'templates', 'examples', 'archive', 'tests', 'test', 'fixtures', 'scratch'].includes(directoryName)) continue;
+        if (viaLink && !firstVisit(child)) continue;
         // Content reached through a link belongs to the skill that links to it.
         walk(child, viaLink ? (currentSkill || child) : currentSkill);
         continue;
       }
       const extension = extname(child).toLowerCase();
-      const owner = currentSkill || (viaLink ? dirname(child) : '');
-      if (owner && SKILL_BINARY_EXTENSIONS.has(extension)) {
-        noteBinary(child, owner);
-      } else if (!viaLink && isAgentControlPath(child)) {
+      if (currentSkill && SKILL_BINARY_EXTENSIONS.has(extension)) {
+        noteBinary(child, currentSkill);
+      } else if (isAgentControlPath(child)) {
         add(child);
-      } else if (owner) {
+      } else if (currentSkill) {
         add(child, true);
       } else {
         continue;
@@ -603,11 +672,6 @@ export function collectAgentControlFiles(roots, options = {}) {
     }
   }
   return { files, errors, findings };
-}
-
-/** True for a path inside an agent's skills folder. @param {string} filePath */
-export function isSkillsTreePath(filePath) {
-  return IN_SKILLS_RE.test(`${normalizeAgentPath(filePath)}/`);
 }
 
 /**

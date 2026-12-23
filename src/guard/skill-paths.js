@@ -16,6 +16,11 @@ export const AGENT_CODE_EXTENSIONS = new Set([
 ]);
 /** Compiled programs. They cannot be read as text, so they are reported, not analyzed. */
 export const SKILL_BINARY_EXTENSIONS = new Set(['.node', '.exe', '.dll', '.so', '.dylib', '.scr', '.com', '.msi', '.pif']);
+// Folders where an agent keeps skills. A skill installer links or copies one skill into several of them.
+export const SKILL_HOME_FOLDERS = ['.claude', '.codex', '.agents', '.cursor', '.gemini', '.windsurf', '.kilocode', '.opencode'];
+const SKILL_HOMES = String.raw`(?:\.claude|\.codex|\.agents|\.cursor|\.gemini|\.windsurf|\.kilocode|\.opencode|\.config\/opencode|\.codeium\/windsurf)`;
+export const IN_SKILLS_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}\/(?:[^/]+\/)*skills\/`);
+export const IN_SKILL_HOME_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}(?:\/|$)`);
 /** Folders the main scan skips, which inside a skill can still hold code the skill runs. */
 export const SKILL_HIDDEN_FOLDERS = new Set(['node_modules', 'dist', 'build']);
 // Keeps a hostile tree from stalling a scan. Going over it is reported, never skipped in silence.
@@ -25,9 +30,15 @@ function segments(relativePath) {
   return String(relativePath || '').replace(/\\/g, '/').split('/').filter(Boolean);
 }
 
-/** Type declarations describe code and hold none. @param {string} filePath */
-export function isDeclarationFile(filePath) {
-  return /\.d\.[cm]?ts$/i.test(String(filePath || ''));
+/** True for a path inside an agent's skills folder. @param {string} filePath */
+export function isSkillsTreePath(filePath) {
+  return IN_SKILLS_RE.test(`${String(filePath || '').replace(/\\/g, '/').toLowerCase()}/`);
+}
+
+/** True for a script or a compiled program, by name. @param {string} filePath */
+export function isCodeOrProgramName(filePath) {
+  const extension = extname(String(filePath || '')).toLowerCase();
+  return AGENT_CODE_EXTENSIONS.has(extension) || SKILL_BINARY_EXTENSIONS.has(extension);
 }
 
 function hasRootAbove(parts, skillRoots) {
@@ -64,7 +75,8 @@ export function isInsideSkill(relativePath, skillRoots) {
 
 /**
  * True for code that a skill ships in a folder the main scan skips: its own
- * node_modules, dist or build folder.
+ * node_modules, dist or build folder. A folder inside an agent's skills tree counts as
+ * a skill even without a SKILL.md, because every skill beside it can load from it.
  * @param {string} relativePath
  * @param {Set<string>} skillRoots
  * @param {Set<string>} [ignoredFolders] folder names that hide a skill when they sit above it
@@ -74,8 +86,9 @@ export function isHiddenSkillCode(relativePath, skillRoots, ignoredFolders = new
   const at = parts.findIndex((part) => SKILL_HIDDEN_FOLDERS.has(part));
   if (at === -1) return false;
   const name = parts[parts.length - 1];
-  if (!AGENT_CODE_EXTENSIONS.has(extname(name).toLowerCase()) || isDeclarationFile(name)) return false;
+  // Declaration files are read too: a file named x.d.ts can hold runnable code.
+  if (!AGENT_CODE_EXTENSIONS.has(extname(name).toLowerCase())) return false;
   const above = parts.slice(0, at);
   if (above.some((part) => ignoredFolders.has(part))) return false;
-  return hasRootAbove(above, skillRoots);
+  return hasRootAbove(above, skillRoots) || isSkillsTreePath(above.join('/'));
 }
