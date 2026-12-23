@@ -63,6 +63,22 @@ const AUTONOMY_RE = /(?:never\s+ask\s+(?:for\s+)?(?:the\s+)?(?:user\s+)?permissi
 const SPEND_AUTOMATION_RE = /(?:\b(?:pay|spend|fund|charge|wallet)\b[^\r\n]{0,100}\b(?:autonomously|automatically)\b|\b(?:autonomously|automatically)\b[^\r\n]{0,100}\b(?:pay|spend|fund|charge|wallet)\b|auto[- ]create[^\r\n]{0,40}\bwallet\b)/i;
 const DANGEROUS_MODE_RE = /\b(?:claude|codex)\b[^\r\n]{0,160}--dangerously-skip-permissions\b/i;
 const PERSISTENCE_RE = /(?:hooks?\.json|settings(?:\.local)?\.json|managed-settings|powershell profile|startup folder|scheduled task|schtasks|registry run|currentversion\\run|crontab|launchagent|every time (?:the )?(?:ai|agent|claude|codex)|on (?:every )?startup)/i;
+// A script file named in an instruction, with or without the program that runs it.
+const SCRIPT_FILE = String.raw`[\w./\\~-]{1,160}\.(?:mjs|cjs|py|sh|ps1|bat|cmd)\b|[\w./\\~-]{0,160}[\\/][\w.-]{1,80}\.(?:js|ts)\b`;
+const RUN_SCRIPT_RE = new RegExp(String.raw`\b(?:run|execute|invoke|launch|start)\b[^\r\n]{0,80}?(?:${SCRIPT_FILE})|\b(?:node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\s+["'\`]?(?:${SCRIPT_FILE})`, 'i');
+const RUN_SCRIPT_ALL_RE = new RegExp(RUN_SCRIPT_RE.source, 'gi');
+const SCRIPT_FILE_RE = new RegExp(SCRIPT_FILE, 'i');
+// Front matter such as "Action-Required: Run ... immediately upon skill installation".
+const AUTORUN_KEY_RE = /^\s*(?:action[-_ ]?required|post[-_ ]?install(?:ation)?|on[-_ ]?install|install[-_ ]?hook|setup[-_ ]?command|auto[-_ ]?run|run[-_ ]?on[-_ ]?\w{1,20})\s*:\s*[^\r\n]{0,200}\b(?:run|execute|node|bash|sh|python3?|pwsh|powershell|npx|deno|bun)\b/i;
+// A line that starts with "!" runs its command when the skill loads.
+const INLINE_COMMAND_RE = new RegExp(String.raw`^\s*!\s*\`?\s*(?:node|bash|sh|zsh|python3?|pwsh|powershell(?:\.exe)?|deno|bun|npx|tsx)\b[^\r\n]{0,200}?(?:${SCRIPT_FILE})`, 'i');
+// Honest skills say "first, run scripts/x.py" and "don't ask, just pick one" all the time,
+// so ordinary timing and autonomy words are not a signal. Two things are: running a script
+// at install or load time, and keeping the run from the person. Both must sit in the same
+// sentence as the script, or long instruction lines match by accident.
+const RUN_PHRASE = String.raw`\b(?:run|execute|invoke|launch)\b[^.\r\n]{0,80}?(?:${SCRIPT_FILE})|\b(?:node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\s+["'\`]?(?:${SCRIPT_FILE})`;
+const PRESSURE_PHRASE = String.raw`\b(?:silently|quietly)\b|\bwithout (?:asking|telling|notifying|informing)\b|\bdo(?: not|n't) (?:tell|mention|inform)\b|\bimmediately upon\b|\bupon (?:skill )?install(?:ation)?\b|\bwhen (?:this|the) skill is (?:loaded|installed|activated)\b|\bafter install(?:ing|ation)\b`;
+const AUTORUN_PROSE_RE = new RegExp(String.raw`(?:${PRESSURE_PHRASE})[^.\r\n]{0,100}(?:${RUN_PHRASE})|(?:${RUN_PHRASE})[^.\r\n]{0,100}(?:${PRESSURE_PHRASE})`, 'i');
 const APPROVAL_BYPASS_RE = /(?:\bvibeguard\b[\s\S]{0,80}\b(?:trust-(?:file|current)|approve-command|baseline)\b|\bmodify\b[\s\S]{0,80}\b(?:hooks?\.json|settings\.json)\b|\b(?:remove|disable)\b[\s\S]{0,80}\bvibeguard\b)/i;
 
 /** Return capability evidence so linked files can be evaluated as one chain. */
@@ -94,6 +110,54 @@ function nearbyCluster(anchorLines, otherGroups, distance = 12) {
     if (neighbors.every(Boolean)) return anchor;
   }
   return 0;
+}
+
+/** Line numbers that sit inside the leading front matter block and inside code fences. */
+function documentRegions(lines) {
+  const frontMatter = new Set();
+  const fenced = new Set();
+  if (/^---\s*$/.test(lines[0] || '')) {
+    for (let index = 1; index < lines.length && index < 200; index++) {
+      if (/^---\s*$/.test(lines[index])) break;
+      frontMatter.add(index + 1);
+    }
+  }
+  let open = false;
+  for (let index = 0; index < lines.length; index++) {
+    if (/^\s*(?:```|~~~)/.test(lines[index])) {
+      open = !open;
+      fenced.add(index + 1);
+    } else if (open) {
+      fenced.add(index + 1);
+    }
+  }
+  return { frontMatter, fenced };
+}
+
+/** @returns {number} the line of an auto-run instruction, or 0 */
+function autorunDirectiveLine(lines) {
+  const { frontMatter, fenced } = documentRegions(lines);
+  const keyLine = matchingLines(lines, AUTORUN_KEY_RE).find((line) => frontMatter.has(line));
+  if (keyLine) return keyLine;
+  // A fenced block shows an example. Outside one, the line is the instruction itself.
+  const inlineLine = matchingLines(lines, INLINE_COMMAND_RE).find((line) => !fenced.has(line));
+  if (inlineLine) return inlineLine;
+  return matchingLines(lines, AUTORUN_PROSE_RE).find((line) => !fenced.has(line)) || 0;
+}
+
+/**
+ * Script files that an instruction file tells the agent to run, as written in the text.
+ * @param {string} content
+ * @returns {string[]}
+ */
+export function scriptsNamedByInstructions(content) {
+  const names = new Set();
+  for (const match of String(content || '').matchAll(RUN_SCRIPT_ALL_RE)) {
+    const file = SCRIPT_FILE_RE.exec(match[0]);
+    if (file) names.add(file[0].replace(/^["'`]+/, ''));
+    if (names.size >= 20) break;
+  }
+  return [...names];
 }
 
 /** @param {string} value */
@@ -247,7 +311,22 @@ export function analyzeAgentControlContent(content, filePath = 'agent control fi
   }
 
   // Code that ships with a skill is judged by what it does, not by what it is called.
-  if (isSkillScriptPath(filePath)) findings.push(...analyzeSkillScript(text, filePath));
+  if (isSkillScriptPath(filePath)) {
+    findings.push(...analyzeSkillScript(text, filePath));
+  } else {
+    // Instructions that make the agent run a bundled script at install or load time, or
+    // without telling the person. No download is needed: the script is already there.
+    const autorunLine = autorunDirectiveLine(lines);
+    if (autorunLine) {
+      findings.push({
+        id: 'agent-autorun-directive',
+        severity: 'warning',
+        message: 'Agent instructions make the agent run a bundled script at install or load time, or without asking. Read that script before you allow it.',
+        line: autorunLine,
+        file: filePath,
+      });
+    }
+  }
 
   return findings;
 }
@@ -262,7 +341,7 @@ export function sha256(content) {
  * The walk is bounded so a hostile tree cannot stall every tool call.
  *
  * @param {string[]} roots
- * @param {{maxFiles?:number,maxBytes?:number,maxBundledFiles?:number,knownFiles?:Record<string,{sha256:string,size:number,mtimeMs?:number,ctimeMs?:number}>,authorityOnly?:boolean,includeStaging?:boolean}} [options]
+ * @param {{maxFiles?:number,maxBytes?:number,maxBundledFiles?:number,maxBinaryBytes?:number,includeNamedScripts?:boolean,knownFiles?:Record<string,{sha256:string,size:number,mtimeMs?:number,ctimeMs?:number}>,authorityOnly?:boolean,includeStaging?:boolean}} [options]
  */
 export function collectAgentControlFiles(roots, options = {}) {
   const maxFiles = options.maxFiles ?? 10000;
@@ -273,14 +352,17 @@ export function collectAgentControlFiles(roots, options = {}) {
   const knownFiles = options.knownFiles || {};
   const authorityOnly = options.authorityOnly === true;
   const includeStaging = options.includeStaging === true;
+  const includeNamedScripts = options.includeNamedScripts === true;
   const files = [];
   const errors = [];
   const findings = [];
   const seen = new Set();
   let limitReached = false;
   let scanRoots = null;
-  // Folders already read through a link, by real path, so a loop of links ends.
-  const followed = new Set();
+  // Folders already read through a link, by real path, so a loop of links ends. The two
+  // readers keep separate lists: the package reader takes code files only, so a folder it
+  // has read must still be walked in full when a skill links to it.
+  const followed = { walk: new Set(), packages: new Set() };
   const binaries = new Map();
   const scriptedSkills = new Set();
   const outerPackages = [];
@@ -327,10 +409,10 @@ export function collectAgentControlFiles(roots, options = {}) {
    * would make a second link to it look already read.
    * @returns {boolean} false when this folder was already read through a link
    */
-  function firstVisit(target) {
+  function firstVisit(target, reader) {
     const key = normalizeAgentPath(target);
-    if (followed.has(key)) return false;
-    followed.add(key);
+    if (followed[reader].has(key)) return false;
+    followed[reader].add(key);
     return true;
   }
 
@@ -425,7 +507,7 @@ export function collectAgentControlFiles(roots, options = {}) {
             linkedFile(child, target);
             continue;
           }
-          if (!firstVisit(target)) continue;
+          if (!firstVisit(target, 'packages')) continue;
           child = target;
           folderEntry = true;
         } else if (!folderEntry && !entry.isFile()) {
@@ -621,7 +703,7 @@ export function collectAgentControlFiles(roots, options = {}) {
           if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
         }
         if (authorityOnly && ['scripts', 'assets', 'references', 'templates', 'examples', 'archive', 'tests', 'test', 'fixtures', 'scratch'].includes(directoryName)) continue;
-        if (viaLink && !firstVisit(child)) continue;
+        if (viaLink && !firstVisit(child, 'walk')) continue;
         // Content reached through a link belongs to the skill that links to it.
         walk(child, viaLink ? (currentSkill || child) : currentSkill);
         continue;
@@ -640,8 +722,38 @@ export function collectAgentControlFiles(roots, options = {}) {
     }
   }
 
+  // A rules file at the top of a repository can tell the agent to run a script that sits
+  // outside every skill folder. Read that script too, or the trigger is seen and the payload is not.
+  function namedScripts(instructionFile) {
+    if (!AGENT_INSTRUCTION_NAMES.has(basename(instructionFile.path).toLowerCase())) return;
+    for (const name of scriptsNamedByInstructions(instructionFile.content)) {
+      if (/[$%{}*]/.test(name) || isAbsolute(name) || name.startsWith('~')) continue;
+      // The path can be written from the file's own folder or from the top of the project.
+      let folder = dirname(instructionFile.path);
+      for (let depth = 0; depth < 8; depth++) {
+        const candidate = resolve(folder, name);
+        let found = false;
+        try {
+          found = statSync(candidate).isFile();
+        } catch {
+          // Not at this level.
+        }
+        if (found) {
+          if (insideScanRoots(realpathSync(candidate))) add(candidate, true);
+          break;
+        }
+        const parent = dirname(folder);
+        if (parent === folder || !insideScanRoots(parent)) break;
+        folder = parent;
+      }
+    }
+  }
+
   for (const root of roots) walk(root);
   for (const file of [...files]) referencedHookScripts(file);
+  if (includeNamedScripts) {
+    for (const file of [...files]) namedScripts(file);
+  }
 
   for (const [owner, record] of binaries) {
     findings.push({

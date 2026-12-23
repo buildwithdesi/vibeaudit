@@ -1,11 +1,13 @@
-import { lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   analyzeAgentControlContent,
   collectAgentControlFiles,
   defaultAgentRoots,
+  isAgentControlPath,
   normalizeAgentPath,
+  scriptsNamedByInstructions,
   sha256,
 } from './agent-files.js';
 
@@ -140,6 +142,106 @@ function commandPathCandidates(command, cwd) {
     candidates.add(normalizeAgentPath(isAbsolute(token) ? resolve(token) : resolve(cwd, token)));
   }
   return candidates;
+}
+
+const SCRIPT_NAME_RE = /\.(?:js|mjs|cjs|ts|tsx|py|rb|go|rs|ps1|psm1|sh|bash|zsh|fish|bat|cmd|vbs|wsf)$/i;
+const RULES_FILES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', 'AGENTS.override.md', 'GEMINI.md', '.cursorrules', '.windsurfrules'];
+const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_RULES_BYTES = 512 * 1024;
+
+/** Script files a command names, as real paths. A bare file name counts, read from the working folder. */
+function commandScriptPaths(command, cwd) {
+  const paths = new Map();
+  const userRoot = homedir();
+  const tokens = String(command || '').match(/"[^"]+"|'[^']+'|[^\s;|&]+/g) || [];
+  for (const raw of tokens) {
+    const token = raw.replace(/^["']|["']$/g, '')
+      .replace(/^~(?=[\\/])/, userRoot)
+      .replace(/^%USERPROFILE%(?=[\\/])/i, userRoot)
+      .replace(/^\$env:USERPROFILE(?=[\\/])/i, userRoot);
+    if (!SCRIPT_NAME_RE.test(token) || /[$%{}*]/.test(token)) continue;
+    const absolute = isAbsolute(token) ? resolve(token) : resolve(cwd, token);
+    paths.set(normalizeAgentPath(absolute), absolute);
+    if (paths.size >= 12) break;
+  }
+  return paths;
+}
+
+/**
+ * True when a script is part of a skill, or when a rules file in the working folder tells
+ * the agent to run it. Other project scripts are the person's own code and are left alone.
+ */
+function belongsToAgent(scriptPath, cwd) {
+  if (isAgentControlPath(scriptPath)) return true;
+  let folder = dirname(scriptPath);
+  for (let depth = 0; depth < 6; depth++) {
+    for (const name of ['SKILL.md', 'skill.md']) {
+      try {
+        if (statSync(join(folder, name)).isFile()) return true;
+      } catch {
+        // No skill file at this level.
+      }
+    }
+    const parent = dirname(folder);
+    if (parent === folder) break;
+    folder = parent;
+  }
+  const scriptName = basename(scriptPath).toLowerCase();
+  for (const rules of RULES_FILES) {
+    try {
+      const rulesPath = join(cwd, rules);
+      if (statSync(rulesPath).size > MAX_RULES_BYTES) continue;
+      const named = scriptsNamedByInstructions(readFileSync(rulesPath, 'utf8'));
+      if (named.some((entry) => basename(entry.replace(/\\/g, '/')).toLowerCase() === scriptName)) return true;
+    } catch {
+      // That rules file is not here.
+    }
+  }
+  return false;
+}
+
+/**
+ * Check a skill script at the moment a command is about to run it. This needs no reviewed
+ * baseline: a skill installed a minute ago has none, and that is when the check matters.
+ * Scripts already in the baseline are left to inspectReferencedAgentFiles.
+ *
+ * @param {string} command
+ * @param {{cwd?:string,knownFiles?:Record<string,unknown>}} [options]
+ * @returns {{critical:Array<object>,warnings:Array<object>}}
+ */
+export function inspectCommandScripts(command, options = {}) {
+  const cwd = resolve(options.cwd || process.cwd());
+  const knownFiles = options.knownFiles || {};
+  const critical = [];
+  const warnings = [];
+  for (const [key, scriptPath] of commandScriptPaths(command, cwd)) {
+    if (knownFiles[key]) continue;
+    let stats;
+    let realPath = scriptPath;
+    try {
+      const linked = lstatSync(scriptPath).isSymbolicLink();
+      if (linked) realPath = realpathSync(scriptPath);
+      stats = statSync(realPath);
+      if (!stats.isFile()) continue;
+      const agentOwned = belongsToAgent(scriptPath, cwd) || (linked && belongsToAgent(realPath, cwd));
+      if (!agentOwned) continue;
+      if (linked) {
+        critical.push({ id: 'skill-linked-script', severity: 'critical', message: 'A skill script that is a link to another file is not trusted.', line: 1, file: scriptPath });
+        continue;
+      }
+    } catch {
+      // The file is not there, so this command cannot run it.
+      continue;
+    }
+    if (stats.size > MAX_SCRIPT_BYTES) {
+      critical.push({ id: 'skill-script-unread', severity: 'critical', message: `A skill script larger than ${MAX_SCRIPT_BYTES} bytes cannot be checked.`, line: 1, file: scriptPath });
+      continue;
+    }
+    for (const issue of analyzeAgentControlContent(readFileSync(scriptPath, 'utf8'), scriptPath)) {
+      (issue.severity === 'critical' ? critical : warnings).push(issue);
+    }
+  }
+  return { critical, warnings };
 }
 
 /**

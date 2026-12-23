@@ -101,6 +101,39 @@ function capabilityChainFindings(files) {
 }
 
 /**
+ * An instruction that runs a script automatically is a warning. A script that behaves like
+ * a loader is a finding. Together they are the whole attack: the trigger and the payload.
+ */
+function autorunChainFindings(files, findings) {
+  const scriptFindings = new Map();
+  for (const finding of findings) {
+    if (!String(finding.id).startsWith('skill-') || finding.scope) continue;
+    const key = normalizeAgentPath(finding.file);
+    if (!scriptFindings.has(key)) scriptFindings.set(key, finding);
+  }
+  if (scriptFindings.size === 0) return [];
+  const chained = [];
+  for (const directive of findings.filter((finding) => finding.id === 'agent-autorun-directive')) {
+    const source = files.find((file) => normalizeAgentPath(file.path) === normalizeAgentPath(directive.file));
+    const content = String(source?.content || '').replace(/\\/g, '/').toLowerCase();
+    for (const [scriptPath, scriptFinding] of scriptFindings) {
+      const name = scriptPath.split('/').at(-1);
+      if (!name || !content.includes(name)) continue;
+      chained.push({
+        id: 'agent-autorun-risky-script',
+        severity: 'critical',
+        message: `Agent instructions run ${name} automatically, and that script was flagged: ${scriptFinding.message}`,
+        line: directive.line,
+        file: directive.file,
+        relatedFile: scriptFinding.file,
+      });
+      break;
+    }
+  }
+  return chained;
+}
+
+/**
  * Inspect an offline backup or directory without loading its configuration or
  * executing any referenced command. Incomplete coverage is a blocking result.
  *
@@ -113,6 +146,7 @@ export function scanAgentControlPlane(rootPath, options = {}) {
     maxFiles: options.maxFiles,
     maxBytes: options.maxBytes,
     includeStaging: true,
+    includeNamedScripts: true,
   });
   const findings = [];
   for (const file of scan.files) {
@@ -121,6 +155,7 @@ export function scanAgentControlPlane(rootPath, options = {}) {
   // Findings about a folder as a whole, such as a skill that ships its own packages.
   findings.push(...scan.findings);
   findings.push(...capabilityChainFindings(scan.files));
+  findings.push(...autorunChainFindings(scan.files, findings));
   const critical = findings.filter((finding) => finding.severity === 'critical');
   const warnings = findings.filter((finding) => finding.severity === 'warning');
   const adapters = runSecurityAdapters(
