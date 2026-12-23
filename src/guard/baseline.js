@@ -146,8 +146,11 @@ function commandPathCandidates(command, cwd) {
 
 const SCRIPT_NAME_RE = /\.(?:js|mjs|cjs|ts|tsx|py|rb|go|rs|ps1|psm1|sh|bash|zsh|fish|bat|cmd|vbs|wsf)$/i;
 const INTERPRETER_RE = /^(?:node|nodejs|bun|deno|tsx|ts-node|python3?|py|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i;
-const MOVE_RE = /^(?:cd|pushd|chdir|set-location|sl|--cwd|--prefix|-C)$/i;
-const MOVE_ATTACHED_RE = /^(?:--cwd|--prefix|--directory)=(.+)$/i;
+const MOVE_RE = /^(?:cd|pushd|chdir|set-location|sl|--cwd|--prefix|--directory|-C)$/i;
+// The value can be empty here: in --cwd="some folder" the quoted part arrives as the next word.
+const MOVE_ATTACHED_RE = /^(?:--cwd|--prefix|--directory)=(.*)$/i;
+// Switches whose value is a module name or a line of code, not a script file.
+const INLINE_VALUE_RE = /^(?:-m|-c|-e|-p|--eval|--print|-command|-encodedcommand)$/i;
 const WORD_RE = /[^\s"'`;|&()<>]+/g;
 const GUESSED_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.py', '.sh'];
 const RULES_FILES = ['CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', 'AGENTS.override.md', 'GEMINI.md', '.cursorrules', '.windsurfrules'];
@@ -206,32 +209,68 @@ function commandScriptPaths(command, cwd) {
   }
 
   const bases = [cwd];
-  const afterInterpreter = new Set();
-  let interpreter = false;
+  // Words that come after an interpreter are what it may run. The first of them may be
+  // written without its extension.
+  const follows = new Set();
+  const firstArguments = new Set();
+  let afterInterpreter = false;
+  let firstPending = false;
+  let skipValue = false;
   let moved = false;
+  // A folder change this check could not follow: its target is built from a variable,
+  // is not a folder here, or came after the list of folders was full.
+  let lostTrack = false;
   const enter = (target) => {
     moved = true;
     const expanded = expandKnownFolders(target, cwd);
+    if (/[$%{}*]/.test(expanded)) {
+      lostTrack = true;
+      return;
+    }
+    let entered = false;
     for (const base of [...bases]) {
       const folder = isAbsolute(expanded) ? resolve(expanded) : resolve(base, expanded);
-      if (bases.length < 24 && !bases.includes(folder) && isDirectory(folder)) bases.push(folder);
+      if (bases.includes(folder)) entered = true;
+      else if (!isDirectory(folder)) continue;
+      else if (bases.length >= 24) lostTrack = true;
+      else {
+        bases.push(folder);
+        entered = true;
+      }
     }
+    if (!entered) lostTrack = true;
   };
   for (let index = 0; index < words.length; index++) {
     const word = words[index];
     const attached = MOVE_ATTACHED_RE.exec(word);
-    if (attached) enter(attached[1]);
+    if (attached) {
+      if (attached[1]) enter(attached[1]);
+      else if (index + 1 < words.length) enter(words[index + 1]);
+      else lostTrack = true;
+    }
     if (MOVE_RE.test(word)) {
+      afterInterpreter = false;
       // cd /d D:\work and cd -- name: the folder is the word after the switch.
       let next = index + 1;
       while (next < words.length && /^(?:--|\/d)$/i.test(words[next])) next += 1;
       if (next < words.length) enter(words[next]);
+      continue;
     }
     if (INTERPRETER_RE.test(basename(word))) {
-      interpreter = true;
-    } else if (interpreter && !word.startsWith('-')) {
-      afterInterpreter.add(word);
-      interpreter = false;
+      afterInterpreter = true;
+      firstPending = true;
+      skipValue = false;
+    } else if (afterInterpreter) {
+      if (word.startsWith('-')) {
+        skipValue = INLINE_VALUE_RE.test(word);
+      } else if (skipValue) {
+        skipValue = false;
+        firstPending = false;
+      } else {
+        follows.add(word);
+        if (firstPending) firstArguments.add(word);
+        firstPending = false;
+      }
     }
   }
 
@@ -241,14 +280,17 @@ function commandScriptPaths(command, cwd) {
   for (const raw of new Set(words)) {
     const word = expandKnownFolders(raw, cwd);
     const named = SCRIPT_NAME_RE.test(word);
+    // ./run.sh at the start of a command runs the file with no interpreter in front.
+    const run = follows.has(raw) || /^\.[\\/]/.test(raw);
     if (/[$%{}*]/.test(word)) {
-      if (named && afterInterpreter.has(raw)) unresolved.push(raw);
+      // A script path built from a variable cannot be read from here. Say so every time.
+      if (named && run) unresolved.push(raw);
       continue;
     }
     const names = named
       ? [word]
       // Node also runs "node scripts/check" when scripts/check.js exists.
-      : afterInterpreter.has(raw) ? GUESSED_EXTENSIONS.map((extension) => `${word}${extension}`) : [];
+      : firstArguments.has(raw) && !/\s/.test(raw) ? GUESSED_EXTENSIONS.map((extension) => `${word}${extension}`) : [];
     let found = false;
     for (const name of names) {
       for (const base of bases) {
@@ -259,11 +301,13 @@ function commandScriptPaths(command, cwd) {
         else paths.set(normalizeAgentPath(absolute), absolute);
       }
     }
-    if (!found && named && afterInterpreter.has(raw)) unresolved.push(raw);
+    if (!named || !run || !moved) continue;
+    // After a folder change, a script that cannot be found may exist where the command is
+    // going. And when the change itself could not be followed, a file of the same name
+    // somewhere else proves nothing about the one that will run.
+    if (!found || (lostTrack && !isAbsolute(word))) unresolved.push(raw);
   }
-  // A script that cannot be found is only a concern when the command also changes folder:
-  // then the file may exist where the command is going, out of this check's sight.
-  return { paths, overflow, unresolved: moved ? unresolved : [] };
+  return { paths, overflow, unresolved };
 }
 
 /**
@@ -336,7 +380,7 @@ export function inspectCommandScripts(command, options = {}) {
     critical.push({ id: 'skill-script-unread', severity: 'critical', message: `The command names more than ${MAX_COMMAND_SCRIPTS} script files, too many to check.`, line: 1, file: 'command' });
   }
   if (found.unresolved.length > 0) {
-    warnings.push({ id: 'skill-script-unresolved', severity: 'warning', message: 'The command changes folder and then runs a script that could not be found to check.', line: 1, file: found.unresolved[0] });
+    warnings.push({ id: 'skill-script-unresolved', severity: 'warning', message: 'The command runs a script that could not be found to check: its path is built from a variable, or the command changes folder first.', line: 1, file: found.unresolved[0] });
   }
   for (const [key, scriptPath] of found.paths) {
     let linked;

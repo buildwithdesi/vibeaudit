@@ -66,8 +66,8 @@ const PERSISTENCE_RE = /(?:hooks?\.json|settings(?:\.local)?\.json|managed-setti
 // Instruction text is searched in single passes with simple patterns, then compared by
 // position. One large pattern with nested gaps would let a crafted line stall the scan.
 const SCRIPT_EXTENSION_RE = /\.(?:mjs|cjs|py|sh|ps1|bat|cmd|js|ts)$/i;
-// Words are split on space, quotes, brackets and the marks Markdown and shells put around a name.
-const WORD_RUN_RE = /[^\s"'`()<>,;|&*#[\]{}=]+/g;
+// Words are split only on characters a file name does not hold. Markdown marks are handled per word.
+const WORD_RUN_RE = /[^\s"'`()<>,;]+/g;
 const MAX_SCRIPT_NAME = 300;
 const RUN_WORD_RE = /\b(?:run|execute|invoke|launch|start|node|bash|zsh|python3?|pwsh|powershell|deno|bun|tsx)\b/gi;
 // Honest skills say "first, run scripts/x.py" and "don't ask, just pick one" all the time,
@@ -169,6 +169,44 @@ function isPathCode(code) {
     || code === 95 || code === 46 || code === 47 || code === 92 || code === 126 || code === 45;
 }
 
+/** True for a script file name. A .js or .ts file needs a folder in front: "Node.js" is a name, not a file. */
+function isScriptName(text) {
+  if (!SCRIPT_EXTENSION_RE.test(text.slice(-5))) return false;
+  return !/\.(?:js|ts)$/i.test(text.slice(-3)) || /[\\/]/.test(text);
+}
+
+/**
+ * The script names one written word can hold. Brackets, stars and equals signs are legal
+ * in file names and are also Markdown and shell marks, so both readings are returned:
+ * the word as written, and the word with the marks around it removed.
+ * @returns {Array<{text:string,from:number}>}
+ */
+function scriptNamesIn(word) {
+  const names = [];
+  const take = (from, to) => {
+    const text = word.slice(from, to);
+    if (isScriptName(text) && !names.some((name) => name.text === text)) names.push({ text, from });
+  };
+  // As written, without the punctuation that ends a sentence.
+  let end = word.length;
+  while (end > 0 && '.:!?'.includes(word[end - 1])) end -= 1;
+  take(0, end);
+  // Without Markdown marks at either end: **name**, [name], _name_.
+  let from = 0;
+  let to = end;
+  while (from < to && !isPathCode(word.charCodeAt(from))) from += 1;
+  while (to > from && (!isPathCode(word.charCodeAt(to - 1)) || word[to - 1] === '.')) to -= 1;
+  if (word.charCodeAt(to - 1) === 95) {
+    while (to > from && word.charCodeAt(to - 1) === 95) to -= 1;
+    while (from < to && word.charCodeAt(from) === 95) from += 1;
+  }
+  take(from, to);
+  // After an equals sign: --script=tools/check.mjs.
+  const equals = word.lastIndexOf('=', to);
+  if (equals !== -1 && equals + 1 < to) take(equals + 1, to);
+  return names;
+}
+
 /**
  * Script files that a line of text tells the reader to run: a file name with a run word
  * or an interpreter shortly before it. Every step is a single pass or a binary search.
@@ -179,28 +217,14 @@ function scriptsToRun(line) {
   const scripts = [];
   let runWords = null;
   for (const match of line.matchAll(WORD_RUN_RE)) {
-    const word = match[0];
-    if (word.length > MAX_SCRIPT_NAME) continue;
-    // Drop what is left of Markdown marks at either end, and the full stop of a sentence.
-    let from = 0;
-    let to = word.length;
-    while (from < to && !isPathCode(word.charCodeAt(from))) from += 1;
-    while (to > from && (!isPathCode(word.charCodeAt(to - 1)) || word[to - 1] === '.')) to -= 1;
-    // An underscore is part of many file names, and also Markdown's mark for emphasis:
-    // _scripts/check.py_. Drop a trailing run of them, and the same marks in front.
-    if (word.charCodeAt(to - 1) === 95) {
-      while (to > from && word.charCodeAt(to - 1) === 95) to -= 1;
-      while (from < to && word.charCodeAt(from) === 95) from += 1;
+    if (match[0].length > MAX_SCRIPT_NAME) continue;
+    for (const name of scriptNamesIn(match[0])) {
+      runWords = runWords || offsets(line, RUN_WORD_RE);
+      const start = match.index + name.from;
+      const at = lastAtOrBelow(runWords, 'end', start);
+      if (at === -1 || start - runWords[at].end > RUN_REACH) continue;
+      scripts.push({ text: name.text, start, end: start + name.text.length, runStart: runWords[at].start });
     }
-    const text = word.slice(from, to);
-    if (!SCRIPT_EXTENSION_RE.test(text.slice(-5))) continue;
-    // "Node.js" and "Next.js" are names, not files: a .js or .ts file needs a folder in front.
-    if (/\.(?:js|ts)$/i.test(text.slice(-3)) && !/[\\/]/.test(text)) continue;
-    runWords = runWords || offsets(line, RUN_WORD_RE);
-    const start = match.index + from;
-    const at = lastAtOrBelow(runWords, 'end', start);
-    if (at === -1 || start - runWords[at].end > RUN_REACH) continue;
-    scripts.push({ text, start, end: start + text.length, runStart: runWords[at].start });
   }
   return scripts;
 }
