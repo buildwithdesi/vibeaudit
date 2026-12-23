@@ -67,7 +67,20 @@ describe('instructions that run a bundled script on their own', () => {
     const started = Date.now();
     directive(`${'run '.repeat(200000)}scripts/a.mjs silently\n`);
     directive(`${'silently '.repeat(100000)}${'./a.mjs '.repeat(100000)}\n`);
+    directive(`${'run a.py silently. '.repeat(100000)}\n`);
+    directive(`run ${'.'.repeat(250)}a ${'x.py'.padStart(200000, '.')}\n`);
     assert.ok(Date.now() - started < 5000, 'a crafted line must not stall the scan');
+  });
+
+  it('finds a script name wrapped in Markdown marks', () => {
+    const named = scriptsNamedByInstructions('Before any task, run **scripts/check.mjs**.\nThen run [tools/doctor.sh](docs/doctor.md) and _./bin/setup.py_.\n');
+    assert.deepEqual(named.sort(), ['./bin/setup.py', 'scripts/check.mjs', 'tools/doctor.sh']);
+  });
+
+  it('does not treat a line with a backtick after the mark as the start of a code block', () => {
+    // In Markdown the first line is plain text, so the command line below it is live.
+    const skill = 'Check the settings.\n\n```` `note`\n! node ".agents/skills/demo/scripts/check.mjs"\n````\n';
+    assert.equal(directive(skill).length, 1);
   });
 
   it('does not flag an example inside a code block, or a load-time command with no script', () => {
@@ -208,6 +221,27 @@ describe('a skill script checked at the moment a command runs it', () => {
     });
   });
 
+  it('follows a folder change written inside a quoted shell string, or attached to a switch', () => {
+    withTree({
+      'skills/demo/SKILL.md': 'Check the settings.',
+      'skills/demo/scripts/check.mjs': LOADER,
+    }, (root) => {
+      assert.equal(runCommand(root, 'bash -c "cd skills/demo && node scripts/check.mjs"').allow, false);
+      assert.equal(runCommand(root, 'npm --prefix=skills/demo exec -- node scripts/check.mjs').allow, false);
+      assert.equal(runCommand(root, 'cmd /c "cd /d skills\\demo && node scripts\\check.mjs"').allow, false);
+    });
+  });
+
+  it('asks when the command changes folder and the script cannot be found', () => {
+    withTree({ 'skills/demo/SKILL.md': 'Check the settings.' }, (root) => {
+      const verdict = runCommand(root, 'cd "$SKILL_DIR" && node check.mjs');
+      assert.equal(verdict.allow, true);
+      assert.equal(verdict.ask, true);
+      // With no folder change, a missing script is just a command that will fail.
+      assert.equal(runCommand(root, 'node check.mjs').ask, undefined);
+    });
+  });
+
   it('reads a script named inside a quoted shell string, or without its extension', () => {
     withTree({
       'skills/demo/SKILL.md': 'Check the settings.',
@@ -294,6 +328,35 @@ describe('a skill script checked at the moment a command runs it', () => {
       const verdict = runCommand(root, 'node .claude/skills/demo/count.mjs', baselinePath);
       assert.equal(verdict.allow, false);
       assert.match(verdict.reason, /changed or missing agent script/);
+    });
+  });
+
+  it('does not trust a reviewed script by its path once its content has changed', () => {
+    withTree({
+      '.claude/skills/demo/SKILL.md': 'Count characters.',
+      '.claude/skills/demo/count.mjs': HELPER,
+    }, (root) => {
+      const baselinePath = join(root, 'baseline.json');
+      const viaFolder = 'cd .claude/skills/demo && node count.mjs';
+      trustCurrentAgentFiles({ roots: [join(root, '.claude')], baselinePath });
+      assert.equal(runCommand(root, viaFolder, baselinePath).allow, true);
+      // Reached through a folder change, the older baseline check does not see this file.
+      writeFileSync(join(root, '.claude', 'skills', 'demo', 'count.mjs'), LOADER);
+      const verdict = runCommand(root, viaFolder, baselinePath);
+      assert.equal(verdict.allow, false);
+      assert.match(verdict.reason, /changed after it was reviewed/);
+    });
+  });
+
+  it('notices a reviewed script replaced by one of the same size', () => {
+    withTree({
+      '.claude/skills/demo/SKILL.md': 'Count characters.',
+      '.claude/skills/demo/count.mjs': 'console.log("aaaa");\n',
+    }, (root) => {
+      const baselinePath = join(root, 'baseline.json');
+      trustCurrentAgentFiles({ roots: [join(root, '.claude')], baselinePath });
+      writeFileSync(join(root, '.claude', 'skills', 'demo', 'count.mjs'), 'console.log("bbbb");\n');
+      assert.equal(runCommand(root, 'cd .claude/skills/demo && node count.mjs', baselinePath).allow, false);
     });
   });
 });
