@@ -220,11 +220,16 @@ if ($PSCmdlet.ShouldProcess('Claude, Codex, and PowerShell for the current Windo
     }
 
     New-Item -ItemType Directory -Path (Join-Path $guardRootFull 'bin') -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $guardRootFull 'src\guard') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $projectRoot 'bin\vibeguard.js') -Destination (Join-Path $guardRootFull 'bin\vibeguard.js') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot 'bin\vibeguard-hook.js') -Destination (Join-Path $guardRootFull 'bin\vibeguard-hook.js') -Force
-    Get-ChildItem -LiteralPath (Join-Path $projectRoot 'src\guard') -Filter '*.js' -File |
-        Copy-Item -Destination (Join-Path $guardRootFull 'src\guard') -Force
+    # The entry points import modules across src (guard, precheck, rules, trusted-tools).
+    # Copy the whole tree: a partial copy leaves the installed CLI unable to start.
+    # Remove the old runtime copy first, or Copy-Item would nest a second src folder inside it.
+    $runtimeSource = Join-Path $guardRootFull 'src'
+    if (Test-Path -LiteralPath $runtimeSource) {
+        Remove-Item -LiteralPath $runtimeSource -Recurse -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'src') -Destination $runtimeSource -Recurse -Force
     [System.IO.File]::WriteAllText((Join-Path $guardRootFull 'package.json'), "{`"type`":`"module`"}`r`n", [System.Text.UTF8Encoding]::new($false))
 
     # Establish trust before enabling hooks. A failed review leaves no active hook behind.
