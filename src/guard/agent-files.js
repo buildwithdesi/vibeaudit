@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { analyzeSkillScript, isSkillScriptPath } from './skill-script.js';
@@ -17,6 +17,8 @@ const AGENT_INSTRUCTION_NAMES = new Set([
   'claude.md',
   'claude.local.md',
   'gemini.md',
+  '.cursorrules',
+  '.windsurfrules',
 ]);
 
 const DIRECT_AGENT_FILES = [
@@ -26,10 +28,21 @@ const DIRECT_AGENT_FILES = [
   'CLAUDE.md',
   'CLAUDE.local.md',
   'GEMINI.md',
+  '.cursorrules',
+  '.windsurfrules',
   '.mcp.json',
   'mcp.json',
   '.claude.json',
 ];
+
+// Folders where an agent keeps skills. A skill installer links or copies the same skill into several of them.
+const SKILL_HOME_FOLDERS = ['.claude', '.codex', '.agents', '.cursor', '.gemini', '.windsurf', '.kilocode', '.opencode'];
+const SKILL_HOMES = String.raw`(?:\.claude|\.codex|\.agents|\.cursor|\.gemini|\.windsurf|\.kilocode|\.opencode|\.config\/opencode|\.codeium\/windsurf)`;
+const IN_SKILLS_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}\/(?:[^/]+\/)*skills\/`);
+const IN_SKILL_HOME_RE = new RegExp(String.raw`(?:^|\/)${SKILL_HOMES}(?:\/|$)`);
+// Packages bundled with a skill are read as code only. The limit keeps a hostile tree from stalling a scan.
+const BUNDLED_CODE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
+const MAX_BUNDLED_CODE_FILES = 2000;
 
 const AGENT_CONFIG_NAMES = new Set([
   '.claude.json',
@@ -109,7 +122,7 @@ export function isAgentControlPath(filePath) {
       /(?:^|\/)\.codex(?:\/|$)/.test(normalized)) return true;
   const extension = extname(name);
   const isAgentCode = AGENT_CODE_EXTENSIONS.has(extension);
-  const inSkills = /(?:^|\/)(?:\.claude|\.codex|\.agents|\.cursor)\/(?:[^/]+\/)*skills\//.test(normalized);
+  const inSkills = IN_SKILLS_RE.test(normalized);
   if (inSkills) return name === 'skill.md' || isAgentCode;
   const inHooks = /(?:^|\/)(?:\.claude|\.codex|\.cursor)\/(?:[^/]+\/)*hooks\//.test(normalized);
   if (inHooks) return isAgentCode;
@@ -255,18 +268,90 @@ export function sha256(content) {
  * The walk is bounded so a hostile tree cannot stall every tool call.
  *
  * @param {string[]} roots
- * @param {{maxFiles?:number,maxBytes?:number,knownFiles?:Record<string,{sha256:string,size:number,mtimeMs?:number,ctimeMs?:number}>,authorityOnly?:boolean,includeStaging?:boolean}} [options]
+ * @param {{maxFiles?:number,maxBytes?:number,maxBundledFiles?:number,knownFiles?:Record<string,{sha256:string,size:number,mtimeMs?:number,ctimeMs?:number}>,authorityOnly?:boolean,includeStaging?:boolean}} [options]
  */
 export function collectAgentControlFiles(roots, options = {}) {
   const maxFiles = options.maxFiles ?? 10000;
   const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
+  const maxBundledFiles = options.maxBundledFiles ?? MAX_BUNDLED_CODE_FILES;
   const knownFiles = options.knownFiles || {};
   const authorityOnly = options.authorityOnly === true;
   const includeStaging = options.includeStaging === true;
   const files = [];
   const errors = [];
+  const findings = [];
   const seen = new Set();
   let limitReached = false;
+  let scanRoots = null;
+
+  // Real paths of the folders this scan covers, so a link that lands inside them is not reported.
+  function insideScanRoots(target) {
+    if (!scanRoots) {
+      scanRoots = [];
+      for (const root of roots) {
+        try {
+          scanRoots.push(normalizeAgentPath(realpathSync(root)));
+        } catch {
+          // A root that does not exist covers nothing.
+        }
+      }
+    }
+    const normalized = normalizeAgentPath(target);
+    return scanRoots.some((root) => normalized === root || normalized.startsWith(`${root.replace(/\/$/, '')}/`));
+  }
+
+  // A skill folder can be a link to another folder. Its files load like any other skill,
+  // so a link that leaves the scanned folders is a hole in the scan, not a detail.
+  function linkedSkillFolder(linkPath) {
+    let target;
+    try {
+      target = realpathSync(linkPath);
+    } catch {
+      // A dead link loads nothing.
+      return;
+    }
+    if (insideScanRoots(target)) return;
+    errors.push(`${linkPath}: link inside a skill points outside the scanned folders (${target}); its contents were not checked`);
+  }
+
+  // Packages shipped inside a skill never pass a package manager, so no dependency check
+  // sees them. Read their code here, and say that the skill carries its own packages.
+  function bundledPackages(packagesPath, skillRoot) {
+    findings.push({
+      id: 'skill-bundled-dependencies',
+      severity: 'warning',
+      message: 'Skill ships its own node_modules folder. No package check covers it. Confirm each bundled package against the public registry.',
+      line: 1,
+      file: join(skillRoot, 'SKILL.md'),
+      scope: packagesPath,
+    });
+    let count = 0;
+    const pending = [packagesPath];
+    while (pending.length > 0 && !limitReached) {
+      const folder = pending.pop();
+      let entries;
+      try {
+        entries = readdirSync(folder, { withFileTypes: true });
+      } catch (error) {
+        errors.push(`${folder}: ${error.code || error.message}`);
+        continue;
+      }
+      for (const entry of entries) {
+        const child = join(folder, entry.name);
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (entry.name !== '.git') pending.push(child);
+        } else if (entry.isFile() && BUNDLED_CODE_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
+          count += 1;
+          if (count > maxBundledFiles) {
+            errors.push(`${packagesPath}: more than ${maxBundledFiles} bundled code files; the rest were not checked`);
+            return;
+          }
+          add(child, true);
+        }
+      }
+    }
+  }
 
   function add(filePath, forceAgentCode = false) {
     const absolute = resolve(filePath);
@@ -375,7 +460,7 @@ export function collectAgentControlFiles(roots, options = {}) {
     }
   }
 
-  function walk(entryPath) {
+  function walk(entryPath, skillRoot = '') {
     let stats;
     try {
       stats = statSync(entryPath);
@@ -395,32 +480,42 @@ export function collectAgentControlFiles(roots, options = {}) {
       errors.push(`${entryPath}: ${error.code || error.message}`);
       return;
     }
+    // A folder that holds SKILL.md is a skill wherever it sits, and its scripts load with it.
+    const holdsSkill = !authorityOnly && entries.some((entry) => entry.isFile() && entry.name.toLowerCase() === 'skill.md');
+    const currentSkill = holdsSkill ? entryPath : skillRoot;
     for (const entry of entries) {
       if (limitReached) break;
       const child = join(entryPath, entry.name);
       if (entry.isSymbolicLink()) {
         if (isAgentControlPath(child) || ['.claude', '.codex', '.agents'].includes(entry.name.toLowerCase())) {
           errors.push(`${child}: symbolic links are not trusted agent files`);
+        } else if (currentSkill || IN_SKILLS_RE.test(`${normalizeAgentPath(child)}/`)) {
+          linkedSkillFolder(child);
         }
         continue;
       }
       if (entry.isDirectory()) {
         const directoryName = entry.name.toLowerCase();
-        const inAgentTree = /(?:^|\/)(?:\.claude|\.codex|\.agents|\.cursor)(?:\/|$)/.test(normalizeAgentPath(child));
-        if (['node_modules', '.git', '.next', 'coverage'].includes(directoryName)) continue;
+        const inAgentTree = Boolean(currentSkill) || IN_SKILL_HOME_RE.test(normalizeAgentPath(child));
+        if (directoryName === 'node_modules') {
+          if (currentSkill) bundledPackages(child, currentSkill);
+          continue;
+        }
+        if (['.git', '.next', 'coverage'].includes(directoryName)) continue;
         if (!inAgentTree && ['dist', 'build'].includes(directoryName)) continue;
         if (!includeStaging && (directoryName.includes('plugin-source-staging') || directoryName.includes('plugin-install-staging'))) continue;
         if (authorityOnly && ['scripts', 'assets', 'references', 'templates', 'examples', 'archive', 'tests', 'test', 'fixtures', 'scratch'].includes(entry.name.toLowerCase())) continue;
-        walk(child);
-      } else if (entry.isFile() && isAgentControlPath(child)) {
-        add(child);
+        walk(child, currentSkill);
+      } else if (entry.isFile()) {
+        if (isAgentControlPath(child)) add(child);
+        else if (currentSkill) add(child, true);
       }
     }
   }
 
   for (const root of roots) walk(root);
   for (const file of [...files]) referencedHookScripts(file);
-  return { files, errors };
+  return { files, errors, findings };
 }
 
 /**
@@ -457,6 +552,13 @@ export function defaultAgentRoots(cwd = process.cwd()) {
     join(userRoot, '.cursor', 'rules'),
     join(userRoot, '.cursor', 'hooks.json'),
     join(userRoot, '.cursor', 'mcp.json'),
+    // Skill installers copy or link one skill into every agent they find.
+    join(userRoot, '.gemini', 'skills'),
+    join(userRoot, '.windsurf', 'skills'),
+    join(userRoot, '.codeium', 'windsurf', 'skills'),
+    join(userRoot, '.kilocode', 'skills'),
+    join(userRoot, '.opencode', 'skills'),
+    join(userRoot, '.config', 'opencode', 'skills'),
   ];
 
   try {
@@ -483,7 +585,7 @@ export function defaultAgentRoots(cwd = process.cwd()) {
   for (;;) {
     for (const name of directNames) roots.push(join(ancestor, name));
     if (normalizeAgentPath(ancestor) !== normalizedUserRoot) {
-      for (const folder of ['.claude', '.codex', '.agents', '.cursor']) roots.push(join(ancestor, folder));
+      for (const folder of SKILL_HOME_FOLDERS) roots.push(join(ancestor, folder));
     }
     if (normalizeAgentPath(ancestor) === normalizedUserRoot) break;
     if (ancestor === volumeRoot) break;

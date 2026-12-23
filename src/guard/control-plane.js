@@ -118,6 +118,8 @@ export function scanAgentControlPlane(rootPath, options = {}) {
   for (const file of scan.files) {
     findings.push(...analyzeAgentControlContent(file.content || '', file.path));
   }
+  // Findings about a folder as a whole, such as a skill that ships its own packages.
+  findings.push(...scan.findings);
   findings.push(...capabilityChainFindings(scan.files));
   const critical = findings.filter((finding) => finding.severity === 'critical');
   const warnings = findings.filter((finding) => finding.severity === 'warning');

@@ -99,6 +99,17 @@ export function inspectAgentBaseline(options = {}) {
     }
   }
 
+  // Folder-level findings follow the same rule as file findings: shown on a forced review,
+  // or when something inside that folder is new or changed since the reviewed baseline.
+  const unreviewed = [...added, ...changed].map((filePath) => normalizeAgentPath(filePath));
+  for (const issue of scan.findings) {
+    const scope = normalizeAgentPath(issue.scope || issue.file);
+    const anchor = normalizeAgentPath(issue.file);
+    if (options.forceReview || unreviewed.some((filePath) => filePath === anchor || filePath.startsWith(`${scope}/`))) {
+      suspicious.push(issue);
+    }
+  }
+
   return {
     ok: Boolean(baseline) && added.length === 0 && changed.length === 0 && suspicious.length === 0 && scan.errors.length === 0,
     baselinePath,
