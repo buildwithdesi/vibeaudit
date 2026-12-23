@@ -1,7 +1,7 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, extname, relative } from 'node:path';
-import { isAgentControlPath, isSkillsTreePath } from './guard/agent-files.js';
-import { AGENT_CODE_EXTENSIONS, MAX_BUNDLED_CODE_FILES, SKILL_HIDDEN_FOLDERS, isDeclarationFile } from './guard/skill-paths.js';
+import { isAgentControlPath } from './guard/agent-files.js';
+import { AGENT_CODE_EXTENSIONS, MAX_BUNDLED_CODE_FILES, SKILL_HIDDEN_FOLDERS, isSkillsTreePath } from './guard/skill-paths.js';
 import { isSkillScriptPath } from './guard/skill-script.js';
 
 /** Directories that are never worth scanning. */
@@ -137,7 +137,7 @@ export async function* discoverFiles(root, extraIgnore = []) {
         yield* walkBundled(fullPath);
         continue;
       }
-      if (!entry.isFile() || !AGENT_CODE_EXTENSIONS.has(extname(entry.name).toLowerCase()) || isDeclarationFile(entry.name)) continue;
+      if (!entry.isFile() || !AGENT_CODE_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue;
       bundledFiles += 1;
       if (bundledFiles > MAX_BUNDLED_CODE_FILES) {
         throw new Error(`Scan incomplete. Skills in this folder bundle more than ${MAX_BUNDLED_CODE_FILES} code files in node_modules, dist or build: ${relativePath}`);

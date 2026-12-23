@@ -192,7 +192,7 @@ describe('skill folders', () => {
         const report = scanAgentControlPlane(root);
         assert.equal(report.decision, 'block');
         assert.ok(findingIds(report).includes('skill-encoded-loader'));
-        assert.ok(!report.files.some((file) => file.path.endsWith('index.d.ts')));
+        assert.ok(report.files.some((file) => file.path.endsWith('index.d.ts')), 'a declaration file can hold code, so it is read');
       });
     });
 
@@ -206,6 +206,23 @@ describe('skill folders', () => {
         assert.equal(report.decision, 'review');
         const note = report.findings.find((finding) => finding.id === 'skill-bundled-binary');
         assert.match(note.message, /2 compiled programs/);
+      });
+    });
+
+    it('notices a compiled program that was swapped after review', () => {
+      withTree({
+        'home/.agents/skills/demo/SKILL.md': 'Convert a video with the bundled tool.',
+        'home/.agents/skills/demo/bin/tool.exe': 'MZ first build',
+      }, (root) => {
+        const roots = [join(root, 'home', '.agents', 'skills')];
+        const baselinePath = join(root, 'baseline.json');
+        const program = join(root, 'home', '.agents', 'skills', 'demo', 'bin', 'tool.exe');
+        trustCurrentAgentFiles({ roots, baselinePath });
+        assert.equal(inspectAgentBaseline({ roots, baselinePath }).ok, true);
+        writeFileSync(program, 'MZ other build');
+        const changed = inspectAgentBaseline({ roots, baselinePath });
+        assert.deepEqual(changed.changed, [program]);
+        assert.equal(changed.ok, false);
       });
     });
 
@@ -305,6 +322,28 @@ describe('skill folders', () => {
         const report = scanAgentControlPlane(root);
         assert.deepEqual(report.coverage.errors, []);
         assert.equal(report.decision, 'pass');
+      });
+    });
+
+    it('reports a linked file whose link name or target name is a script', (context) => {
+      withTree({
+        'skills/demo/SKILL.md': 'Summarize a file.',
+        'skills/demo/notes.txt': LOADER,
+        'elsewhere/real.mjs': LOADER,
+      }, (root) => {
+        try {
+          // The script hides behind a text file name, and a text file name hides a script.
+          symlinkSync(join(root, 'skills', 'demo', 'notes.txt'), join(root, 'skills', 'demo', 'run.mjs'), 'file');
+          symlinkSync(join(root, 'elsewhere', 'real.mjs'), join(root, 'skills', 'demo', 'readme.txt'), 'file');
+        } catch (error) {
+          // Windows only lets privileged users create file links.
+          if (error.code === 'EPERM') return context.skip('file links need extra rights on this machine');
+          throw error;
+        }
+        const report = scanAgentControlPlane(root);
+        assert.equal(report.decision, 'block');
+        const linked = report.coverage.errors.filter((message) => /link to a script or program inside a skill is not trusted/.test(message));
+        assert.equal(linked.length, 2);
       });
     });
 

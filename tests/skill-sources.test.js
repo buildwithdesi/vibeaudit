@@ -97,7 +97,8 @@ describe('skill path rules', () => {
     assert.equal(isHiddenSkillCode('skills/demo/node_modules/a/index.js', roots, ignored), true);
     assert.equal(isHiddenSkillCode('skills/demo/dist/run.cjs', roots, ignored), true);
     assert.equal(isHiddenSkillCode('skills/demo/node_modules/a/run.sh', roots, ignored), true);
-    assert.equal(isHiddenSkillCode('skills/demo/node_modules/a/index.d.ts', roots, ignored), false);
+    assert.equal(isHiddenSkillCode('skills/demo/node_modules/a/index.d.ts', roots, ignored), true);
+    assert.equal(isHiddenSkillCode('.agents/skills/node_modules/shared/index.js', new Set(), ignored), true);
     assert.equal(isHiddenSkillCode('skills/demo/node_modules/a/package.json', roots, ignored), false);
     assert.equal(isHiddenSkillCode('node_modules/a/index.js', roots, ignored), false);
     assert.equal(isHiddenSkillCode('coverage/skills/demo/node_modules/a/index.js', new Set(['coverage/skills/demo']), ignored), false);
