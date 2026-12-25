@@ -50,9 +50,9 @@ const CLIENT_ENV_REFS = [
 /** Patterns where secret values are assigned directly in client code. */
 const INLINE_SECRET_PATTERNS = [
   // Hardcoded API keys passed to SDK constructors in client files
-  { regex: /(?:apiKey|api_key|authKey|auth_key|secretKey|secret_key|privateKey|private_key)\s*[:=]\s*['"`]([A-Za-z0-9_-]{16,})['"`]/gi, label: 'API key hardcoded in client-side code — visible in DevTools Sources' },
+  { regex: /(apiKey|api_key|authKey|auth_key|secretKey|secret_key|privateKey|private_key)\s*[:=]\s*['"`]([A-Za-z0-9_-]{16,})['"`]/gi, label: 'API key hardcoded in client-side code — visible in DevTools Sources' },
   // Authorization headers built client-side with hardcoded tokens
-  { regex: /['"`](?:Bearer|Basic)\s+([A-Za-z0-9_+/=-]{20,})['"`]/g, label: 'Hardcoded auth header in client code — visible in DevTools Network tab' },
+  { regex: /['"`](Bearer|Basic)\s+([A-Za-z0-9_+/=-]{20,})['"`]/g, label: 'Hardcoded auth header in client code — visible in DevTools Network tab' },
 ];
 
 /** @type {Rule} */
@@ -83,12 +83,11 @@ export const clientBundleSecrets = {
       // Check for inline secrets (always).
       for (const { regex, label } of INLINE_SECRET_PATTERNS) {
         regex.lastIndex = 0;
-        let real = false;
         let m;
         while ((m = regex.exec(line)) !== null) {
-          if (!isPlaceholderValue(m[1])) { real = true; break; }
-        }
-        if (real) {
+          const [, fieldOrScheme, value] = m;
+          if (isPlaceholderValue(value)) continue;
+          // Quoting even a truncated line can expose this or a neighboring credential.
           findings.push({
             ruleId: 'client-bundle-secrets',
             ruleName: 'Client Bundle Secrets',
@@ -96,9 +95,10 @@ export const clientBundleSecrets = {
             message: label,
             file: file.relativePath,
             line: i + 1,
-            evidence: trimmed.slice(0, 100),
+            evidence: `${fieldOrScheme} [redacted]`,
             fix: `Never put secrets in client-side code. Move sensitive operations to a server-side API route. The browser bundle is fully readable — open DevTools → Sources and search for any string.`,
           });
+          break;
         }
       }
 

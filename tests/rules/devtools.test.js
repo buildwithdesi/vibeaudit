@@ -27,6 +27,32 @@ describe('client-bundle-secrets', () => {
     assert.ok(findings.length > 0, 'Should detect hardcoded API key in client file');
   });
 
+  it('keeps only the field or auth scheme as evidence, even on a shared line', () => {
+    const file = makeFile('src/components/Chat.jsx', [
+      'const options = {',
+      '  apiKey: "example_key_placeholder", auth_key: "clientValue0123456789", header: "Bearer otherValue0123456789",',
+      '  fallback: "Basic abcdefghij0123456789+/==",',
+      '};',
+    ].join('\n'));
+    const findings = clientBundleSecrets.check(file);
+    assert.deepEqual(findings.map(({ line, evidence }) => [line, evidence]), [
+      [2, 'auth_key [redacted]'],
+      [2, 'Bearer [redacted]'],
+      [3, 'Basic [redacted]'],
+    ]);
+    assert.doesNotMatch(JSON.stringify(findings), /clientValue|otherValue|abcdefghij|example_key/);
+  });
+
+  it('still skips placeholder credentials and keeps public env reference names', () => {
+    const file = makeFile('src/app/page.tsx', [
+      'const apiKey = "example_key_placeholder";',
+      'const token = process.env.NEXT_PUBLIC_SECRET_KEY;',
+    ].join('\n'));
+    assert.deepEqual(clientBundleSecrets.check(file).map(f => f.evidence), [
+      'process.env.NEXT_PUBLIC_SECRET_KEY',
+    ]);
+  });
+
   it('skips server-side files', () => {
     const file = makeFile('api/chat.js', 'const apiKey = "sk-proj-abc123def456ghi789jkl012"');
     const findings = clientBundleSecrets.check(file);
